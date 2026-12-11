@@ -142,6 +142,7 @@ test {
     _ = ue8m0_codec;
     _ = rope_words;
     _ = nanbeige43;
+    _ = weight_only.split;
     _ = sparse_index;
     _ = phase_arena;
     _ = scale_pairs;
