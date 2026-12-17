@@ -87,6 +87,7 @@ const linux_deepseek = [_][]const u8{
 const linux_fast = [_][]const u8{
     "test-spec-grammar-tree-host",
     "test-kv-transfer-host",
+    "test-adaptive-effort-host",
     "compile-checkpoint-identity",
     "compile-cluster-header-host",
     "compile-digest-cache",
@@ -356,6 +357,7 @@ const macos_deepseek = [_][]const u8{
 
 const macos_fast = [_][]const u8{
     "test-spec-grammar-tree-host",
+    "test-adaptive-effort-host",
     "test-flashnext-load-admission",
     "test-flashnext-ssd-budget-host",
     "test-flashnext-ssd-review-host",
