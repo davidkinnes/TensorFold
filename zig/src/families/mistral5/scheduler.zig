@@ -80,12 +80,17 @@ pub const Scheduler = struct {
     decode_ns_total: u64 = 0,
     drafted_total: u64 = 0,
     accepted_total: u64 = 0,
+    requests_started: u64 = 0,
+    prefilling_count: usize = 0,
     last_decode_tps: f64 = 0.0,
     last_prefill_tps: f64 = 0.0,
 
     pub const Stats = struct {
         running: usize,
+        prefilling: usize,
+        decoding: usize,
         waiting: usize,
+        requests_started: u64,
         used_kv_tokens: u64,
         prompt_tokens_total: u64,
         prefill_seconds_total: f64,
@@ -106,9 +111,14 @@ pub const Scheduler = struct {
             running += 1;
             used_kv += r.pos;
         };
+        const pref = self.prefilling_count;
+        const dec = if (running > pref) running - pref else 0;
         return .{
             .running = running,
+            .prefilling = pref,
+            .decoding = dec,
             .waiting = self.pending.items.len,
+            .requests_started = self.requests_started,
             .used_kv_tokens = used_kv,
             .prompt_tokens_total = self.prompt_tokens_total,
             .prefill_seconds_total = @as(f64, @floatFromInt(self.prefill_ns_total)) / 1e9,
@@ -116,8 +126,8 @@ pub const Scheduler = struct {
             .decode_seconds_total = @as(f64, @floatFromInt(self.decode_ns_total)) / 1e9,
             .drafted_total = self.drafted_total,
             .accepted_total = self.accepted_total,
-            .live_decode_tps = if (running > 0) self.last_decode_tps else 0.0,
-            .live_prefill_tps = self.last_prefill_tps,
+            .live_decode_tps = if (dec > 0) self.last_decode_tps else 0.0,
+            .live_prefill_tps = if (pref > 0) self.last_prefill_tps else 0.0,
         };
     }
 
@@ -144,6 +154,12 @@ pub const Scheduler = struct {
         while (true) {
             // 1. Admit pending requests into free slots and run batched prefill.
             while (self.admitOne()) |req| {
+                {
+                    self.mu.lockUncancelable(self.io);
+                    self.prefilling_count += 1;
+                    self.requests_started += 1;
+                    self.mu.unlock(self.io);
+                }
                 const t0 = std.Io.Clock.awake.now(self.io);
                 const first_tok = self.eng.forwardPrefill(
                     req.slot,
@@ -152,6 +168,9 @@ pub const Scheduler = struct {
                     req.top_p,
                     &req.rng,
                 ) catch {
+                    self.mu.lockUncancelable(self.io);
+                    self.prefilling_count -= 1;
+                    self.mu.unlock(self.io);
                     req.markDone("error", true);
                     self.releaseSlot(req.slot);
                     continue;
@@ -164,6 +183,7 @@ pub const Scheduler = struct {
                 {
                     self.mu.lockUncancelable(self.io);
                     defer self.mu.unlock(self.io);
+                    self.prefilling_count -= 1;
                     self.prompt_tokens_total += req.prompt_ids.len;
                     self.prefill_ns_total += @intCast(@max(req.prefill_ns, 1));
                     self.completion_tokens_total += 1;

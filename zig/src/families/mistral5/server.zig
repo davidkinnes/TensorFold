@@ -212,8 +212,18 @@ fn handleConn(
         const free_toks: u64 = if (pool_toks > st.used_kv_tokens) pool_toks - st.used_kv_tokens else 0;
         const resp = try std.fmt.allocPrint(
             a,
-            "{{\"status\":\"ok\",\"model\":\"{s}\",\"context_length\":{d},\"max_model_len\":{d},\"lanes\":{d},\"requests_running\":{d},\"requests_waiting\":{d},\"pool_tokens\":{d},\"pool_free_tokens\":{d},\"completion_tokens_total\":{d},\"decode_seconds_total\":{d:.6},\"prompt_tokens_total\":{d},\"prefill_seconds_total\":{d:.6},\"drafted_total\":{d},\"accepted_total\":{d},\"live\":{{\"connections\":{d},\"waiting\":{d},\"decode_tokens_per_second\":{d:.2},\"prefill_tokens_per_second\":{d:.2}}}}}",
-            .{ MODEL_ID, shared.eng.max_seq, shared.eng.max_seq, shared.eng.num_slots, st.running, st.waiting, pool_toks, free_toks, st.completion_tokens_total, st.decode_seconds_total, st.prompt_tokens_total, st.prefill_seconds_total, st.drafted_total, st.accepted_total, st.running, st.waiting, st.live_decode_tps, st.live_prefill_tps },
+            "{{\"status\":\"ok\",\"model\":\"{s}\",\"model_ids\":[\"{s}\"],\"max_batch_size\":{d},\"warming\":false,\"backend\":\"cuda\",\"device\":\"NVIDIA GB10\",\"context_length\":{d},\"max_model_len\":{d},\"lanes\":{d},\"requests_running\":{d},\"requests_waiting\":{d},\"streams\":{{\"decoding\":{d},\"prefilling\":{d},\"paused\":0}},\"pool_tokens\":{d},\"pool_free_tokens\":{d},\"completion_tokens_total\":{d},\"decode_seconds_total\":{d:.6},\"prompt_tokens_total\":{d},\"prefill_seconds_total\":{d:.6},\"drafted_total\":{d},\"accepted_total\":{d},\"live\":{{\"connections\":{d},\"waiting\":{d},\"decode_tokens_per_second\":{d:.2},\"prefill_tokens_per_second\":{d:.2}}}}}",
+            .{ MODEL_ID, MODEL_ID, shared.eng.num_slots, shared.eng.max_seq, shared.eng.max_seq, shared.eng.num_slots, st.running, st.waiting, st.decoding, st.prefilling, pool_toks, free_toks, st.completion_tokens_total, st.decode_seconds_total, st.prompt_tokens_total, st.prefill_seconds_total, st.drafted_total, st.accepted_total, st.running, st.waiting, st.live_decode_tps, st.live_prefill_tps },
+        );
+        defer a.free(resp);
+        return sendJson(a, fd, "200 OK", resp);
+    }
+    if (std.mem.eql(u8, method, "GET") and std.mem.eql(u8, path, "/v1/load")) {
+        const st = shared.sched.snapshotStats();
+        const resp = try std.fmt.allocPrint(
+            a,
+            "{{\"model\":\"{s}\",\"parked\":false,\"lanes\":{d},\"running\":{d},\"waiting\":{d},\"requests_started\":{d},\"tokens\":{{\"prefill_compute\":{d},\"prefill_cache\":0,\"decode\":{d}}}}}",
+            .{ MODEL_ID, shared.eng.num_slots, st.running, st.waiting, st.requests_started, st.prompt_tokens_total, st.completion_tokens_total },
         );
         defer a.free(resp);
         return sendJson(a, fd, "200 OK", resp);
