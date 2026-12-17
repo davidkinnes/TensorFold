@@ -3079,7 +3079,6 @@ Tools: fail closed on incomplete filtered restart checks in exact_restarts. Than
 - Myelin: portable schedule suggestions enter local compilation and qualification without importing measurements or policies.
 
 - Core: add shared sparse BF16 KV reads with per-query accumulation order and isolated lane tails, covered by host tests.
-- Qwen4 Metal: default-off small-row weight-only split and TFP6 expert-block kernels, strict flag parsing and an M5 NAX byte gate (#7617). Thanks to @ajensenwaud.
 
 - fitq_moe: size runTok16 self-plan nitems for tile=16 instead of quarter_tile (#7634). Thanks to @shanedertrain.
 
