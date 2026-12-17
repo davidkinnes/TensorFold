@@ -1,10 +1,13 @@
-//! Mistral 5 CUDA kernel handles, layer/slot descriptors, and BF16 logit sampler.
+//! Mistral 5 CUDA kernel handles, pooled slot buffers, shard loader, and BF16 logit sampler.
 const std = @import("std");
 const config_mod = @import("config.zig");
 const cuda_api = @import("cuda_api.zig");
 const Cuda = cuda_api.Cuda;
 const CUdeviceptr = cuda_api.CUdeviceptr;
 const CUfunction = cuda_api.CUfunction;
+
+pub const MAX_PREFILL_CHUNK: usize = 64;
+pub const MAX_DECODE_SLOTS: usize = 8;
 
 pub const Fp8Linear = struct {
     w: CUdeviceptr = 0,
@@ -13,53 +16,51 @@ pub const Fp8Linear = struct {
 
 pub const Kernels = struct {
     mod: cuda_api.CUmodule,
-    embed_init_indirect: CUfunction,
+    embed_init_batch: CUfunction,
     wide_read_rms_norm: CUfunction,
     wide_write: CUfunction,
     rms_norm: CUfunction,
-    layer_norm: CUfunction,
     clamped_relu2: CUfunction,
-    gdp_conv1d_silu: CUfunction,
-    gdp_log_decay: CUfunction,
-    gdp_decode: CUfunction,
-    gdp_gated_rms_norm: CUfunction,
     quantize_bf16_to_fp8: CUfunction,
-    fp8_gemv: CUfunction,
-    bf16_gemv: CUfunction,
-    bf16_gemv_f32out: CUfunction,
+    fp8_gemm_batch: CUfunction,
+    bf16_gemm_batch: CUfunction,
+    bf16_gemm_batch_f32out: CUfunction,
     router_topk: CUfunction,
-    mxfp4_moe_w1_relu2: CUfunction,
-    mxfp4_moe_w2_accum: CUfunction,
-    kv_write_fp8_indirect: CUfunction,
-    sparse_mqa_decode_fp8_indirect: CUfunction,
+    mxfp4_moe_w1_relu2_batch: CUfunction,
+    mxfp4_moe_w2_accum_batch: CUfunction,
+    gdp_conv1d_silu_batch: CUfunction,
+    gdp_log_decay_batch: CUfunction,
+    gdp_step_batch: CUfunction,
+    gdp_gated_rms_norm_batch: CUfunction,
+    kv_write_fp8_batch: CUfunction,
+    sparse_mqa_fp8_batch: CUfunction,
     add_bf16: CUfunction,
-    argmax_bf16: CUfunction,
+    argmax_bf16_batch: CUfunction,
 
     pub fn load(c: *const Cuda, cubin: []const u8) !Kernels {
         const mod = try c.loadModule(cubin);
         return .{
             .mod = mod,
-            .embed_init_indirect = try c.getFn(mod, "tf_ml5_embed_init_indirect"),
+            .embed_init_batch = try c.getFn(mod, "tf_ml5_embed_init_batch"),
             .wide_read_rms_norm = try c.getFn(mod, "tf_ml5_wide_read_rms_norm"),
             .wide_write = try c.getFn(mod, "tf_ml5_wide_write"),
             .rms_norm = try c.getFn(mod, "tf_ml5_rms_norm"),
-            .layer_norm = try c.getFn(mod, "tf_ml5_layer_norm"),
             .clamped_relu2 = try c.getFn(mod, "tf_ml5_clamped_relu2"),
-            .gdp_conv1d_silu = try c.getFn(mod, "tf_ml5_gdp_conv1d_silu"),
-            .gdp_log_decay = try c.getFn(mod, "tf_ml5_gdp_log_decay"),
-            .gdp_decode = try c.getFn(mod, "tf_ml5_gdp_decode"),
-            .gdp_gated_rms_norm = try c.getFn(mod, "tf_ml5_gdp_gated_rms_norm"),
             .quantize_bf16_to_fp8 = try c.getFn(mod, "tf_ml5_quantize_bf16_to_fp8"),
-            .fp8_gemv = try c.getFn(mod, "tf_ml5_fp8_gemv"),
-            .bf16_gemv = try c.getFn(mod, "tf_ml5_bf16_gemv"),
-            .bf16_gemv_f32out = try c.getFn(mod, "tf_ml5_bf16_gemv_f32out"),
+            .fp8_gemm_batch = try c.getFn(mod, "tf_ml5_fp8_gemm_batch"),
+            .bf16_gemm_batch = try c.getFn(mod, "tf_ml5_bf16_gemm_batch"),
+            .bf16_gemm_batch_f32out = try c.getFn(mod, "tf_ml5_bf16_gemm_batch_f32out"),
             .router_topk = try c.getFn(mod, "tf_ml5_router_topk"),
-            .mxfp4_moe_w1_relu2 = try c.getFn(mod, "tf_ml5_mxfp4_moe_w1_relu2"),
-            .mxfp4_moe_w2_accum = try c.getFn(mod, "tf_ml5_mxfp4_moe_w2_accum"),
-            .kv_write_fp8_indirect = try c.getFn(mod, "tf_ml5_kv_write_fp8_indirect"),
-            .sparse_mqa_decode_fp8_indirect = try c.getFn(mod, "tf_ml5_sparse_mqa_decode_fp8_indirect"),
+            .mxfp4_moe_w1_relu2_batch = try c.getFn(mod, "tf_ml5_mxfp4_moe_w1_relu2_batch"),
+            .mxfp4_moe_w2_accum_batch = try c.getFn(mod, "tf_ml5_mxfp4_moe_w2_accum_batch"),
+            .gdp_conv1d_silu_batch = try c.getFn(mod, "tf_ml5_gdp_conv1d_silu_batch"),
+            .gdp_log_decay_batch = try c.getFn(mod, "tf_ml5_gdp_log_decay_batch"),
+            .gdp_step_batch = try c.getFn(mod, "tf_ml5_gdp_step_batch"),
+            .gdp_gated_rms_norm_batch = try c.getFn(mod, "tf_ml5_gdp_gated_rms_norm_batch"),
+            .kv_write_fp8_batch = try c.getFn(mod, "tf_ml5_kv_write_fp8_batch"),
+            .sparse_mqa_fp8_batch = try c.getFn(mod, "tf_ml5_sparse_mqa_fp8_batch"),
             .add_bf16 = try c.getFn(mod, "tf_ml5_add_bf16"),
-            .argmax_bf16 = try c.getFn(mod, "tf_ml5_argmax_bf16"),
+            .argmax_bf16_batch = try c.getFn(mod, "tf_ml5_argmax_bf16_batch"),
         };
     }
 };
@@ -91,13 +92,6 @@ pub const SparseMqaWeights = struct {
     wk: Fp8Linear = .{},
     wv: Fp8Linear = .{},
     wo: Fp8Linear = .{},
-    idx_q_norm_w: CUdeviceptr = 0,
-    idx_q_norm_b: CUdeviceptr = 0,
-    idx_wq_b: Fp8Linear = .{},
-    idx_wk: CUdeviceptr = 0,
-    idx_k_norm_w: CUdeviceptr = 0,
-    idx_k_norm_b: CUdeviceptr = 0,
-    idx_weights_proj: CUdeviceptr = 0,
 };
 
 pub const DenseFfnWeights = struct {
@@ -131,31 +125,22 @@ pub const LayerWeights = struct {
     ffn_conn: WideConnWeights = .{},
     dense_ffn: DenseFfnWeights = .{},
     moe: MoeWeights = .{},
-    gdp_state_idx: usize = 0,
-    mqa_state_idx: usize = 0,
+    gdp_pool_idx: usize = 0,
+    mqa_pool_idx: usize = 0,
 };
 
-pub const GdpState = struct {
-    s_mat: CUdeviceptr = 0,
-    q_conv: CUdeviceptr = 0,
-    k_conv: CUdeviceptr = 0,
-    v_conv: CUdeviceptr = 0,
+pub const GdpPool = struct {
+    s_pool: CUdeviceptr = 0,
+    q_conv_pool: CUdeviceptr = 0,
+    k_conv_pool: CUdeviceptr = 0,
+    v_conv_pool: CUdeviceptr = 0,
 };
 
-pub const MqaCache = struct {
-    k_cache: CUdeviceptr = 0,
-    k_scale: CUdeviceptr = 0,
-    v_cache: CUdeviceptr = 0,
-    v_scale: CUdeviceptr = 0,
-    k_idx_cache: CUdeviceptr = 0,
-    k_idx_scale: CUdeviceptr = 0,
-};
-
-pub const Slot = struct {
-    gdp_states: []GdpState,
-    mqa_caches: []MqaCache,
-    decode_graph: ?cuda_api.CUgraphExec = null,
-    prefill_graph: ?cuda_api.CUgraphExec = null,
+pub const MqaPool = struct {
+    k_pool: CUdeviceptr = 0,
+    ks_pool: CUdeviceptr = 0,
+    v_pool: CUdeviceptr = 0,
+    vs_pool: CUdeviceptr = 0,
 };
 
 pub const Target = union(enum) {
@@ -166,7 +151,6 @@ pub const Target = union(enum) {
 
 pub fn resolveLayerTarget(cfg: *const config_mod.Config, l: *LayerWeights, sub: []const u8) ?Target {
     if (std.mem.endsWith(u8, sub, ".qscale_weight")) return null;
-
     if (std.mem.startsWith(u8, sub, "experts.")) {
         const erest = sub["experts.".len..];
         const edot = std.mem.indexOfScalar(u8, erest, '.') orelse return null;
@@ -205,13 +189,6 @@ pub fn resolveLayerTarget(cfg: *const config_mod.Config, l: *LayerWeights, sub: 
         if (std.mem.eql(u8, sub, "attention.wk.weight")) return .{ .quant_fp8 = &l.mqa.wk };
         if (std.mem.eql(u8, sub, "attention.wv.weight")) return .{ .quant_fp8 = &l.mqa.wv };
         if (std.mem.eql(u8, sub, "attention.wo.weight")) return .{ .quant_fp8 = &l.mqa.wo };
-        if (std.mem.eql(u8, sub, "attention.indexer.q_input_norm.weight")) return .{ .alloc_into = &l.mqa.idx_q_norm_w };
-        if (std.mem.eql(u8, sub, "attention.indexer.q_input_norm.bias")) return .{ .alloc_into = &l.mqa.idx_q_norm_b };
-        if (std.mem.eql(u8, sub, "attention.indexer.wq_b.weight")) return .{ .quant_fp8 = &l.mqa.idx_wq_b };
-        if (std.mem.eql(u8, sub, "attention.indexer.wk.weight")) return .{ .alloc_into = &l.mqa.idx_wk };
-        if (std.mem.eql(u8, sub, "attention.indexer.k_norm.weight")) return .{ .alloc_into = &l.mqa.idx_k_norm_w };
-        if (std.mem.eql(u8, sub, "attention.indexer.k_norm.bias")) return .{ .alloc_into = &l.mqa.idx_k_norm_b };
-        if (std.mem.eql(u8, sub, "attention.indexer.weights_proj.weight")) return .{ .alloc_into = &l.mqa.idx_weights_proj };
     }
 
     if (std.mem.eql(u8, sub, "ffn_norm.weight")) return .{ .alloc_into = &l.ffn_norm };
@@ -236,61 +213,10 @@ pub fn resolveLayerTarget(cfg: *const config_mod.Config, l: *LayerWeights, sub: 
     return null;
 }
 
-fn bf16ToF32(bits: u16) f32 {
-    return @bitCast(@as(u32, bits) << 16);
-}
-
-pub fn sampleBf16Logits(raw: []const u16, temperature: f32, top_p: f32, rng: *std.Random.DefaultPrng) u32 {
-    const K = 64;
-    var vals: [K]f32 = @splat(-1e30);
-    var ids: [K]u32 = @splat(0);
-    for (raw, 0..) |b, i| {
-        const v = bf16ToF32(b);
-        if (v > vals[K - 1]) {
-            var p: usize = K - 1;
-            while (p > 0 and v > vals[p - 1]) : (p -= 1) {
-                vals[p] = vals[p - 1];
-                ids[p] = ids[p - 1];
-            }
-            vals[p] = v;
-            ids[p] = @intCast(i);
-        }
-    }
-    const max_v = vals[0];
-    const inv_t = 1.0 / @max(temperature, 1e-5);
-    var probs: [K]f32 = undefined;
-    var sum: f32 = 0.0;
-    for (0..K) |i| {
-        const p = @exp((vals[i] - max_v) * inv_t);
-        probs[i] = p;
-        sum += p;
-    }
-    if (sum <= 0.0) return ids[0];
-    for (0..K) |i| probs[i] /= sum;
-
-    const clamped_p = std.math.clamp(top_p, 0.01, 1.0);
-    var cum: f32 = 0.0;
-    var cutoff: usize = K;
-    for (0..K) |i| {
-        cum += probs[i];
-        if (cum >= clamped_p) {
-            cutoff = i + 1;
-            break;
-        }
-    }
-    var sub_sum: f32 = 0.0;
-    for (0..cutoff) |i| sub_sum += probs[i];
-    const r = rng.random().float(f32) * sub_sum;
-    var acc: f32 = 0.0;
-    for (0..cutoff) |i| {
-        acc += probs[i];
-        if (r <= acc) return ids[i];
-    }
-    return ids[cutoff - 1];
-}
-
 pub fn allocRuntimeBuffers(self: anytype) !void {
     const cfg = &self.cfg;
+    const ns: usize = self.num_slots;
+    const mb: usize = MAX_PREFILL_CHUNK;
     const q_dim: usize = cfg.gdp.n_qk_heads * cfg.gdp.qk_head_dim;
     const k_dim: usize = q_dim * cfg.gdp.num_householder;
     const v_dim: usize = cfg.gdp.n_v_heads * cfg.gdp.v_head_dim * cfg.gdp.num_householder;
@@ -300,60 +226,56 @@ pub fn allocRuntimeBuffers(self: anytype) !void {
     const hidden_e: usize = cfg.moe.expert_hidden_dim;
     const latent: usize = cfg.moe.expert_latent_dim;
 
-    for (self.slots) |*sl| {
-        for (sl.gdp_states) |*st| {
-            st.s_mat = try self.trackAlloc(@as(usize, cfg.gdp.n_qk_heads) * cfg.gdp.qk_head_dim * cfg.gdp.v_head_dim * 4);
-            st.q_conv = try self.trackAlloc(q_dim * 3 * 2);
-            st.k_conv = try self.trackAlloc(k_dim * 3 * 2);
-            st.v_conv = try self.trackAlloc(v_dim * 3 * 2);
-        }
-        for (sl.mqa_caches) |*mc| {
-            mc.k_cache = try self.trackAlloc(@as(usize, self.max_seq) * cfg.head_dim);
-            mc.k_scale = try self.trackAlloc(@as(usize, self.max_seq) * 4);
-            mc.v_cache = try self.trackAlloc(@as(usize, self.max_seq) * cfg.head_dim);
-            mc.v_scale = try self.trackAlloc(@as(usize, self.max_seq) * 4);
-            mc.k_idx_cache = try self.trackAlloc(@as(usize, self.max_seq) * cfg.dsa.head_dim);
-            mc.k_idx_scale = try self.trackAlloc(@as(usize, self.max_seq) * 4);
-        }
+    for (self.gdp_pools) |*gp| {
+        gp.s_pool = try self.trackAlloc(ns * @as(usize, cfg.gdp.n_qk_heads) * cfg.gdp.qk_head_dim * cfg.gdp.v_head_dim * 4);
+        gp.q_conv_pool = try self.trackAlloc(ns * q_dim * 3 * 2);
+        gp.k_conv_pool = try self.trackAlloc(ns * k_dim * 3 * 2);
+        gp.v_conv_pool = try self.trackAlloc(ns * v_dim * 3 * 2);
+    }
+    for (self.mqa_pools) |*mp| {
+        mp.k_pool = try self.trackAlloc(ns * @as(usize, self.max_seq) * cfg.head_dim);
+        mp.ks_pool = try self.trackAlloc(ns * @as(usize, self.max_seq) * 4);
+        mp.v_pool = try self.trackAlloc(ns * @as(usize, self.max_seq) * cfg.head_dim);
+        mp.vs_pool = try self.trackAlloc(ns * @as(usize, self.max_seq) * 4);
     }
 
-    self.d_step_meta = try self.trackAlloc(8);
-    self.streams = try self.trackAlloc(cfg.wide_residual.num_residuals * dim * 4);
-    self.norm_buf = try self.trackAlloc(dim * 2);
-    self.shortcut_buf = try self.trackAlloc(dim * 2);
-    self.mixer_out = try self.trackAlloc(dim * 2);
-    self.ffn_in = try self.trackAlloc(dim * 2);
-    self.ffn_out = try self.trackAlloc(dim * 2);
-    self.shared_out = try self.trackAlloc(dim * 2);
-    self.routed_out = try self.trackAlloc(dim * 2);
-    self.dense_inter = try self.trackAlloc(@as(usize, cfg.hidden_dim) * 2);
-    self.gdp_q = try self.trackAlloc(q_dim * 2);
-    self.gdp_k = try self.trackAlloc(k_dim * 2);
-    self.gdp_v = try self.trackAlloc(v_dim * 2);
-    self.gdp_q_c = try self.trackAlloc(q_dim * 2);
-    self.gdp_k_c = try self.trackAlloc(k_dim * 2);
-    self.gdp_v_c = try self.trackAlloc(v_dim * 2);
-    self.gdp_gate = try self.trackAlloc(o_dim * 2);
-    self.gdp_decay_logit = try self.trackAlloc(cfg.gdp.n_v_heads * 2);
-    self.gdp_beta_logit = try self.trackAlloc(cfg.gdp.n_v_heads * cfg.gdp.num_householder * 2);
-    self.gdp_g = try self.trackAlloc(cfg.gdp.n_v_heads * 4);
-    self.gdp_out = try self.trackAlloc(o_dim * 2);
-    self.gdp_norm_out = try self.trackAlloc(o_dim * 2);
-    self.mqa_q = try self.trackAlloc(@as(usize, cfg.n_heads) * cfg.head_dim * 2);
-    self.mqa_k = try self.trackAlloc(@as(usize, cfg.head_dim) * 2);
-    self.mqa_v = try self.trackAlloc(@as(usize, cfg.head_dim) * 2);
-    self.mqa_out = try self.trackAlloc(@as(usize, cfg.n_heads) * cfg.head_dim * 2);
-    self.idx_k_raw = try self.trackAlloc(@as(usize, cfg.dsa.head_dim) * 2);
-    self.idx_k = try self.trackAlloc(@as(usize, cfg.dsa.head_dim) * 2);
-    self.router_logits = try self.trackAlloc(E * 4);
-    self.top_ids = try self.trackAlloc(16 * 4);
-    self.top_weights = try self.trackAlloc(16 * 4);
-    self.latent_in = try self.trackAlloc(latent * 2);
-    self.moe_inter = try self.trackAlloc(@as(usize, cfg.moe.num_experts_per_tok) * hidden_e * 2);
-    self.latent_out = try self.trackAlloc(latent * 2);
-    self.latent_norm = try self.trackAlloc(latent * 2);
-    self.logits_buf = try self.trackAlloc(@as(usize, cfg.vocab_size) * 2);
-    self.argmax_buf = try self.trackAlloc(4);
+    self.d_token_ids = try self.trackAlloc(mb * 4);
+    self.d_slot_ids = try self.trackAlloc(mb * 4);
+    self.d_positions = try self.trackAlloc(mb * 4);
+    self.streams = try self.trackAlloc(mb * cfg.wide_residual.num_residuals * dim * 4);
+    self.norm_buf = try self.trackAlloc(mb * dim * 2);
+    self.shortcut_buf = try self.trackAlloc(mb * dim * 2);
+    self.mixer_out = try self.trackAlloc(mb * dim * 2);
+    self.ffn_in = try self.trackAlloc(mb * dim * 2);
+    self.ffn_out = try self.trackAlloc(mb * dim * 2);
+    self.shared_out = try self.trackAlloc(mb * dim * 2);
+    self.routed_out = try self.trackAlloc(mb * dim * 2);
+    self.dense_inter = try self.trackAlloc(mb * @as(usize, cfg.hidden_dim) * 2);
+    self.gdp_q = try self.trackAlloc(mb * q_dim * 2);
+    self.gdp_k = try self.trackAlloc(mb * k_dim * 2);
+    self.gdp_v = try self.trackAlloc(mb * v_dim * 2);
+    self.gdp_q_c = try self.trackAlloc(mb * q_dim * 2);
+    self.gdp_k_c = try self.trackAlloc(mb * k_dim * 2);
+    self.gdp_v_c = try self.trackAlloc(mb * v_dim * 2);
+    self.gdp_gate = try self.trackAlloc(mb * o_dim * 2);
+    self.gdp_decay_logit = try self.trackAlloc(mb * cfg.gdp.n_v_heads * 2);
+    self.gdp_beta_logit = try self.trackAlloc(mb * cfg.gdp.n_v_heads * cfg.gdp.num_householder * 2);
+    self.gdp_g = try self.trackAlloc(mb * cfg.gdp.n_v_heads * 4);
+    self.gdp_out = try self.trackAlloc(mb * o_dim * 2);
+    self.gdp_norm_out = try self.trackAlloc(mb * o_dim * 2);
+    self.mqa_q = try self.trackAlloc(mb * @as(usize, cfg.n_heads) * cfg.head_dim * 2);
+    self.mqa_k = try self.trackAlloc(mb * @as(usize, cfg.head_dim) * 2);
+    self.mqa_v = try self.trackAlloc(mb * @as(usize, cfg.head_dim) * 2);
+    self.mqa_out = try self.trackAlloc(mb * @as(usize, cfg.n_heads) * cfg.head_dim * 2);
+    self.router_logits = try self.trackAlloc(mb * E * 4);
+    self.top_ids = try self.trackAlloc(mb * 16 * 4);
+    self.top_weights = try self.trackAlloc(mb * 16 * 4);
+    self.latent_in = try self.trackAlloc(mb * latent * 2);
+    self.moe_inter = try self.trackAlloc(mb * @as(usize, cfg.moe.num_experts_per_tok) * hidden_e * 2);
+    self.latent_out = try self.trackAlloc(mb * latent * 2);
+    self.latent_norm = try self.trackAlloc(mb * latent * 2);
+    self.logits_buf = try self.trackAlloc(ns * @as(usize, cfg.vocab_size) * 2);
+    self.argmax_buf = try self.trackAlloc(ns * 4);
 }
 
 pub fn loadShards(eng: anytype, io: std.Io, dir: []const u8) !void {
@@ -449,4 +371,142 @@ pub fn loadShards(eng: anytype, io: std.Io, dir: []const u8) !void {
             }
         }
     }
+}
+
+fn bf16ToF32(bits: u16) f32 {
+    return @bitCast(@as(u32, bits) << 16);
+}
+
+pub fn sampleBf16Logits(raw: []const u16, temperature: f32, top_p: f32, rng: *std.Random.DefaultPrng) u32 {
+    const K = 64;
+    var vals: [K]f32 = @splat(-1e30);
+    var ids: [K]u32 = @splat(0);
+    for (raw, 0..) |b, i| {
+        const v = bf16ToF32(b);
+        if (v > vals[K - 1]) {
+            var p: usize = K - 1;
+            while (p > 0 and v > vals[p - 1]) : (p -= 1) {
+                vals[p] = vals[p - 1];
+                ids[p] = ids[p - 1];
+            }
+            vals[p] = v;
+            ids[p] = @intCast(i);
+        }
+    }
+    const max_v = vals[0];
+    const inv_t = 1.0 / @max(temperature, 1e-5);
+    var probs: [K]f32 = undefined;
+    var sum: f32 = 0.0;
+    for (0..K) |i| {
+        const p = @exp((vals[i] - max_v) * inv_t);
+        probs[i] = p;
+        sum += p;
+    }
+    if (sum <= 0.0) return ids[0];
+    for (0..K) |i| probs[i] /= sum;
+
+    const clamped_p = std.math.clamp(top_p, 0.01, 1.0);
+    var cum: f32 = 0.0;
+    var cutoff: usize = K;
+    for (0..K) |i| {
+        cum += probs[i];
+        if (cum >= clamped_p) {
+            cutoff = i + 1;
+            break;
+        }
+    }
+    var sub_sum: f32 = 0.0;
+    for (0..cutoff) |i| sub_sum += probs[i];
+    const r = rng.random().float(f32) * sub_sum;
+    var acc: f32 = 0.0;
+    for (0..cutoff) |i| {
+        acc += probs[i];
+        if (r <= acc) return ids[i];
+    }
+    return ids[cutoff - 1];
+}
+
+pub fn gemmFp8(eng: anytype, lin: Fp8Linear, x: CUdeviceptr, y: CUdeviceptr, B: i32, N: i32, K: i32) !void {
+    var pw = lin.w;
+    var psc = lin.scale;
+    var px = x;
+    var py = y;
+    var pb = B;
+    var pn = N;
+    var pk = K;
+    var args = [_]?*anyopaque{ &pw, &psc, &px, &py, &pb, &pn, &pk };
+    try eng.cuda.launchOn(eng.stream, eng.k.fp8_gemm_batch, .{ @intCast(@divTrunc(N + 3, 4)), @intCast(@divTrunc(B + 7, 8)), 1 }, .{ 128, 1, 1 }, 0, &args);
+}
+
+pub fn gemmBf16(eng: anytype, w: CUdeviceptr, x: CUdeviceptr, y: CUdeviceptr, B: i32, N: i32, K: i32) !void {
+    var pw = w;
+    var px = x;
+    var py = y;
+    var pb = B;
+    var pn = N;
+    var pk = K;
+    var args = [_]?*anyopaque{ &pw, &px, &py, &pb, &pn, &pk };
+    try eng.cuda.launchOn(eng.stream, eng.k.bf16_gemm_batch, .{ @intCast(@divTrunc(N + 3, 4)), @intCast(@divTrunc(B + 7, 8)), 1 }, .{ 128, 1, 1 }, 0, &args);
+}
+
+pub fn gemmF32(eng: anytype, w: CUdeviceptr, x: CUdeviceptr, y: CUdeviceptr, B: i32, N: i32, K: i32) !void {
+    var pw = w;
+    var px = x;
+    var py = y;
+    var pb = B;
+    var pn = N;
+    var pk = K;
+    var args = [_]?*anyopaque{ &pw, &px, &py, &pb, &pn, &pk };
+    try eng.cuda.launchOn(eng.stream, eng.k.bf16_gemm_batch_f32out, .{ @intCast(@divTrunc(N + 3, 4)), @intCast(@divTrunc(B + 7, 8)), 1 }, .{ 128, 1, 1 }, 0, &args);
+}
+
+pub fn wideReadNorm(eng: anytype, read_logit: CUdeviceptr, norm_w: CUdeviceptr, out: CUdeviceptr, B: i32) !void {
+    var p_st = eng.streams;
+    var p_rl = read_logit;
+    var p_nw = norm_w;
+    var p_out = out;
+    var rows = B;
+    var num_res: i32 = @intCast(eng.cfg.wide_residual.num_residuals);
+    var dim: i32 = @intCast(eng.cfg.dim);
+    var eps: f32 = eng.cfg.norm_eps;
+    var args = [_]?*anyopaque{ &p_st, &p_rl, &p_nw, &p_out, &rows, &num_res, &dim, &eps };
+    try eng.cuda.launchOn(eng.stream, eng.k.wide_read_rms_norm, .{ @intCast(B), 1, 1 }, .{ 256, 1, 1 }, (eng.cfg.dim + 256) * 4, &args);
+}
+
+pub fn wideWrite(eng: anytype, update: CUdeviceptr, conn: WideConnWeights, B: i32) !void {
+    var p_st = eng.streams;
+    var p_up = update;
+    var p_wl = conn.write_logit;
+    var p_rl = conn.retention_logit;
+    var rows = B;
+    var num_res: i32 = @intCast(eng.cfg.wide_residual.num_residuals);
+    var dim: i32 = @intCast(eng.cfg.dim);
+    var mf: f32 = eng.cfg.wide_residual.max_forget;
+    var args = [_]?*anyopaque{ &p_st, &p_up, &p_wl, &p_rl, &rows, &num_res, &dim, &mf };
+    const total: u32 = @intCast(@as(usize, @intCast(B)) * eng.cfg.dim);
+    try eng.cuda.launchOn(eng.stream, eng.k.wide_write, .{ (total + 255) / 256, 1, 1 }, .{ 256, 1, 1 }, 0, &args);
+}
+
+pub fn conv1dSilu(eng: anytype, x: CUdeviceptr, pool: CUdeviceptr, w: CUdeviceptr, out: CUdeviceptr, B: i32, C: i32, is_prefill: bool) !void {
+    var px = x;
+    var pp = pool;
+    var pw = w;
+    var po = out;
+    var ps = eng.d_slot_ids;
+    var pb = B;
+    var pc = C;
+    var pip: i32 = if (is_prefill) 1 else 0;
+    var args = [_]?*anyopaque{ &px, &pp, &pw, &po, &ps, &pb, &pc, &pip };
+    const gy: u32 = if (is_prefill) 1 else @intCast(B);
+    try eng.cuda.launchOn(eng.stream, eng.k.gdp_conv1d_silu_batch, .{ @intCast(@divTrunc(C + 255, 256)), gy, 1 }, .{ 256, 1, 1 }, 0, &args);
+}
+
+pub fn clampedRelu2(eng: anytype, x: CUdeviceptr, out: CUdeviceptr, n: i64) !void {
+    var px = x;
+    var po = out;
+    var pn = n;
+    var sc: f32 = eng.cfg.squared_relu_tanh_clamp_scale;
+    var inv: f32 = 1.0 / sc;
+    var args = [_]?*anyopaque{ &px, &po, &pn, &sc, &inv };
+    try eng.cuda.launchOn(eng.stream, eng.k.clamped_relu2, .{ @intCast(@divTrunc(n + 255, 256)), 1, 1 }, .{ 256, 1, 1 }, 0, &args);
 }

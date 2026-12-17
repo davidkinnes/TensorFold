@@ -349,3 +349,4 @@ __global__ void tf_ml5_gdp_gated_rms_norm(
 }  // extern "C"
 
 #include "mistral5_moe.cuh"
+#include "mistral5_batch.cuh"

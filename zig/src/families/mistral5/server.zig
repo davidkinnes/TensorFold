@@ -1,6 +1,7 @@
 //! OpenAI-compatible HTTP/1.1 inference server for Mistral 5 on CUDA.
 const std = @import("std");
 const engine_mod = @import("cuda_engine.zig");
+const sched_mod = @import("scheduler.zig");
 const chat_mod = @import("chat.zig");
 const tekken = @import("tekken");
 const Allocator = std.mem.Allocator;
@@ -50,8 +51,12 @@ pub fn main(init: std.process.Init) !void {
     if (c.bind(listen_fd, @ptrCast(&addr), @sizeOf(posix.sockaddr.in)) < 0) return error.BindFailed;
     if (c.listen(listen_fd, 64) < 0) return error.ListenFailed;
 
-    var shared = try SharedState.init(a, io, &eng, &tk, num_slots);
-    defer shared.deinit();
+    var sched = try sched_mod.Scheduler.init(a, io, &eng);
+    defer sched.deinit();
+    const sched_th = try std.Thread.spawn(.{}, sched_mod.Scheduler.runLoop, .{&sched});
+    sched_th.detach();
+
+    var shared = SharedState{ .a = a, .io = io, .eng = &eng, .sched = &sched, .tk = &tk };
 
     var req_counter: u64 = 1;
     while (true) {
@@ -74,43 +79,12 @@ const SharedState = struct {
     a: Allocator,
     io: std.Io,
     eng: *engine_mod.Engine,
+    sched: *sched_mod.Scheduler,
     tk: *const tekken.Tekken,
-    gpu_mu: std.Io.Mutex = .init,
-    slot_mu: std.Io.Mutex = .init,
-    slot_busy: []bool,
-
-    fn init(a: Allocator, io: std.Io, eng: *engine_mod.Engine, tk: *const tekken.Tekken, num_slots: u32) !SharedState {
-        const busy = try a.alloc(bool, num_slots);
-        @memset(busy, false);
-        return .{ .a = a, .io = io, .eng = eng, .tk = tk, .slot_busy = busy };
-    }
-
-    fn deinit(self: *SharedState) void {
-        self.a.free(self.slot_busy);
-    }
-
-    fn acquireSlot(self: *SharedState) ?usize {
-        self.slot_mu.lockUncancelable(self.io);
-        defer self.slot_mu.unlock(self.io);
-        for (self.slot_busy, 0..) |*b, i| {
-            if (!b.*) {
-                b.* = true;
-                return i;
-            }
-        }
-        return null;
-    }
-
-    fn releaseSlot(self: *SharedState, slot: usize) void {
-        self.slot_mu.lockUncancelable(self.io);
-        defer self.slot_mu.unlock(self.io);
-        self.slot_busy[slot] = false;
-    }
 };
 
 fn workerEntry(shared: *SharedState, fd: c_int, req_id: u64) void {
     defer _ = c.close(fd);
-    _ = shared.eng.cuda.cuCtxSetCurrent(shared.eng.cuda.ctx);
     var rng = std.Random.DefaultPrng.init(0x5eed1234abcd5678 ^ req_id);
     handleConn(shared, fd, &rng, req_id) catch |err| {
         std.debug.print("Request #{d} error: {s}\n", .{ req_id, @errorName(err) });
@@ -305,11 +279,6 @@ fn handleCompletions(
     const io = shared.io;
     const eng = shared.eng;
     const tk = shared.tk;
-
-    const slot = shared.acquireSlot() orelse {
-        return sendJson(a, fd, "503 Service Unavailable", "{\"error\":\"all 8 slots busy, retry shortly\"}");
-    };
-    defer shared.releaseSlot(slot);
     const parsed = std.json.parseFromSlice(std.json.Value, a, body, .{}) catch {
         return sendJson(a, fd, "400 Bad Request", "{\"error\":\"invalid json\"}");
     };
@@ -364,22 +333,29 @@ fn handleCompletions(
         return sendJson(a, fd, "400 Bad Request", "{\"error\":\"prompt exceeds max_seq\"}");
     }
 
-    // Reset slot state and prefill (acquiring GPU lock per token so up to 8 slots interleave smoothly!)
-    const t0 = std.Io.Clock.awake.now(io);
-    {
-        shared.gpu_mu.lockUncancelable(io);
-        defer shared.gpu_mu.unlock(io);
-        try eng.resetSlot(slot);
+    // Submit to continuous batching scheduler (batched prefill + M=B decode).
+    var req_state = sched_mod.ReqState{
+        .a = a,
+        .io = io,
+        .prompt_ids = in_ids,
+        .max_tokens = max_tokens,
+        .temperature = temperature,
+        .top_p = top_p,
+        .rng = rng.*,
+    };
+    defer {
+        req_state.cancel();
+        // Wait for scheduler to release req_state before stack unwind.
+        while (true) {
+            req_state.mu.lockUncancelable(io);
+            const is_done = req_state.done;
+            if (!is_done) req_state.cond.waitUncancelable(io, &req_state.mu);
+            req_state.mu.unlock(io);
+            if (is_done) break;
+        }
+        req_state.tokens.deinit(a);
     }
-    var pos: u32 = 0;
-    var next_tok: u32 = 0;
-    for (in_ids, 0..) |tid, i| {
-        const is_last = (i + 1 == in_ids.len);
-        shared.gpu_mu.lockUncancelable(io);
-        defer shared.gpu_mu.unlock(io);
-        next_tok = try eng.forwardTokenSlot(slot, tid, pos, is_last, temperature, top_p, rng);
-        pos += 1;
-    }
+    try shared.sched.submit(&req_state);
 
     if (stream) try sendSseHeaders(fd);
 
@@ -390,18 +366,9 @@ fn handleCompletions(
 
     var in_think = false;
     var comp_tokens: u32 = 0;
-    var finish_reason: []const u8 = "length";
 
-    const td0 = std.Io.Clock.awake.now(io);
-    var step: u32 = 0;
-    while (step < max_tokens and pos < eng.max_seq) : (step += 1) {
-        const tok = next_tok;
-        if (tok == chat_mod.Special.eos) {
-            finish_reason = "stop";
-            break;
-        }
+    while (req_state.popToken()) |tok| {
         comp_tokens += 1;
-
         var is_control = false;
         if (is_chat and tok == chat_mod.Special.think) {
             in_think = true;
@@ -437,7 +404,10 @@ fn handleCompletions(
                     try appendJsonEscaped(a, &chunk, piece);
                     try chunk.appendSlice(a, ",\"finish_reason\":null}]}\n\n");
                 }
-                try writeAll(fd, chunk.items);
+                writeAll(fd, chunk.items) catch {
+                    req_state.cancel();
+                    return;
+                };
             } else {
                 if (in_think) {
                     try gen_reason.appendSlice(a, piece);
@@ -446,19 +416,12 @@ fn handleCompletions(
                 }
             }
         }
-
-        if (step + 1 < max_tokens and pos < eng.max_seq) {
-            shared.gpu_mu.lockUncancelable(io);
-            defer shared.gpu_mu.unlock(io);
-            next_tok = try eng.forwardTokenSlot(slot, tok, pos, true, temperature, top_p, rng);
-            pos += 1;
-        }
     }
-    const td1 = std.Io.Clock.awake.now(io);
-    const dec_s = @as(f64, @floatFromInt(td1.nanoseconds - td0.nanoseconds)) / 1e9;
-    const pref_s = @as(f64, @floatFromInt(td0.nanoseconds - t0.nanoseconds)) / 1e9;
-    const tok_s = if (comp_tokens > 1 and dec_s > 0) @as(f64, @floatFromInt(comp_tokens - 1)) / dec_s else 0.0;
-    std.debug.print("Req #{d}: prompt={d} ({d:.2}s) gen={d} ({d:.2} tok/s) finish={s}\n", .{
+    const finish_reason = req_state.finish_reason;
+    const pref_s = @as(f64, @floatFromInt(req_state.prefill_ns)) / 1e9;
+    const dec_s = @as(f64, @floatFromInt(@max(req_state.decode_end_ns - req_state.decode_start_ns, 1))) / 1e9;
+    const tok_s = if (comp_tokens > 1) @as(f64, @floatFromInt(comp_tokens - 1)) / dec_s else 0.0;
+    std.debug.print("Req #{d}: prompt={d} ({d:.3}s) gen={d} ({d:.2} tok/s) finish={s}\n", .{
         req_id,
         in_ids.len,
         pref_s,
