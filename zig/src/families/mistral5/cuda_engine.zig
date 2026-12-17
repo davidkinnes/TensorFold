@@ -1,8 +1,9 @@
-//! Mistral 5 batched M=B continuous decode and chunked prefill CUDA engine.
+//! Mistral 5 batched M=B continuous decode, chunked prefill, and MTP-3 verify CUDA engine.
 const std = @import("std");
 const config_mod = @import("config.zig");
 const cuda_api = @import("cuda_api.zig");
 const types = @import("cuda_types.zig");
+const mtp_mod = @import("cuda_mtp.zig");
 const Allocator = std.mem.Allocator;
 const Cuda = cuda_api.Cuda;
 const CUdeviceptr = cuda_api.CUdeviceptr;
@@ -16,6 +17,9 @@ pub const GdpPool = types.GdpPool;
 pub const MqaPool = types.MqaPool;
 pub const MAX_PREFILL_CHUNK = types.MAX_PREFILL_CHUNK;
 pub const MAX_DECODE_SLOTS = types.MAX_DECODE_SLOTS;
+pub const MTP_DEPTH = mtp_mod.MTP_DEPTH;
+pub const VERIFY_K = mtp_mod.VERIFY_K;
+pub const MAX_VERIFY_SEQS = mtp_mod.MAX_VERIFY_SEQS;
 
 pub const Engine = struct {
     a: Allocator,
@@ -35,10 +39,13 @@ pub const Engine = struct {
     gdp_pools: []GdpPool,
     mqa_pools: []MqaPool,
     decode_graphs: []?cuda_api.CUgraphExec,
+    verify_graphs: [MAX_VERIFY_SEQS]?cuda_api.CUgraphExec = @splat(null),
+    mtp: mtp_mod.MtpRuntime = .{},
     allocs: std.ArrayList(CUdeviceptr) = .empty,
 
     d_token_ids: CUdeviceptr = 0,
     d_slot_ids: CUdeviceptr = 0,
+    d_seq_slots: CUdeviceptr = 0,
     d_positions: CUdeviceptr = 0,
     streams: CUdeviceptr = 0,
     norm_buf: CUdeviceptr = 0,
@@ -148,11 +155,13 @@ pub const Engine = struct {
                 l.moe.w2_scales = try self.trackAlloc(E * latent * (hidden_e / 32));
             }
         }
-
+        try mtp_mod.preallocExperts(&self);
         try types.loadShards(&self, io, dir);
         try types.allocRuntimeBuffers(&self);
+        self.d_seq_slots = try self.trackAlloc(MAX_PREFILL_CHUNK * 4);
+        try mtp_mod.allocRuntime(&self);
         try self.resetState();
-        try self.captureDecodeGraphs();
+        try self.captureGraphs();
         return self;
     }
 
@@ -160,6 +169,10 @@ pub const Engine = struct {
         for (self.decode_graphs) |mg| if (mg) |g| {
             _ = self.cuda.cuGraphExecDestroy(g);
         };
+        for (self.verify_graphs) |mg| if (mg) |g| {
+            _ = self.cuda.cuGraphExecDestroy(g);
+        };
+        if (self.mtp.snaps.len > 0) self.a.free(self.mtp.snaps);
         self.a.free(self.decode_graphs);
         self.a.free(self.gdp_pools);
         self.a.free(self.mqa_pools);
@@ -189,16 +202,42 @@ pub const Engine = struct {
         }
     }
 
-    fn captureDecodeGraphs(self: *Engine) !void {
+    fn captureGraphs(self: *Engine) !void {
         for (1..self.num_slots + 1) |bs| {
             try cuda_api.check(self.cuda.cuStreamBeginCapture_v2(self.stream, 0));
-            try self.recordBatch(@intCast(bs), false, true);
+            try self.recordBatch(@intCast(bs), 1, false, true, false);
             var graph: cuda_api.CUgraph = undefined;
             try cuda_api.check(self.cuda.cuStreamEndCapture(self.stream, &graph));
             defer _ = self.cuda.cuGraphDestroy(graph);
             var exec: cuda_api.CUgraphExec = undefined;
             try cuda_api.check(self.cuda.cuGraphInstantiateWithFlags(&exec, graph, 0));
             self.decode_graphs[bs - 1] = exec;
+        }
+        const max_vs = @min(@as(usize, self.num_slots), MAX_VERIFY_SEQS);
+        for (1..max_vs + 1) |ns| {
+            try cuda_api.check(self.cuda.cuStreamBeginCapture_v2(self.stream, 0));
+            // Capture all 3 MTP draft steps + on-GPU advance + 4-token base verify into ONE graph!
+            for (0..MTP_DEPTH) |d| {
+                const h_in = if (d % 2 == 0) self.mtp.h_cur else self.mtp.h_next;
+                const h_out = if (d % 2 == 0) self.mtp.h_next else self.mtp.h_cur;
+                try mtp_mod.recordMtpLayer(self, h_in, h_out, @intCast(ns), true);
+                var pdo = self.mtp.d_mtp_out_ids;
+                var pmt = self.mtp.d_mtp_tids;
+                var pmp = self.mtp.d_mtp_pos;
+                var pvt = self.d_token_ids;
+                var pad = self.mtp.d_all_drafts;
+                var pS: i32 = @intCast(ns);
+                var pst: i32 = @intCast(d);
+                var args = [_]?*anyopaque{ &pdo, &pmt, &pmp, &pvt, &pad, &pS, &pst };
+                try self.cuda.launchOn(self.stream, self.k.mtp_advance_step, .{ 1, 1, 1 }, .{ 32, 1, 1 }, 0, &args);
+            }
+            try self.recordBatch(@intCast(ns), @intCast(VERIFY_K), true, true, true);
+            var graph: cuda_api.CUgraph = undefined;
+            try cuda_api.check(self.cuda.cuStreamEndCapture(self.stream, &graph));
+            defer _ = self.cuda.cuGraphDestroy(graph);
+            var exec: cuda_api.CUgraphExec = undefined;
+            try cuda_api.check(self.cuda.cuGraphInstantiateWithFlags(&exec, graph, 0));
+            self.verify_graphs[ns - 1] = exec;
         }
     }
 
@@ -214,6 +253,7 @@ pub const Engine = struct {
         if (std.mem.eql(u8, name, "wide_residual_readout.read_logit")) return .{ .alloc_into = &self.readout_logit };
         if (std.mem.eql(u8, name, "norm.weight")) return .{ .alloc_into = &self.final_norm };
         if (std.mem.eql(u8, name, "output.weight")) return .{ .quant_fp8 = &self.lm_head };
+        if (std.mem.startsWith(u8, name, "mtp")) return mtp_mod.resolveMtpTarget(&self.mtp, &self.cfg, name);
 
         if (!std.mem.startsWith(u8, name, "layers.")) return null;
         const rest = name["layers.".len..];
@@ -223,7 +263,8 @@ pub const Engine = struct {
         return types.resolveLayerTarget(&self.cfg, l, rest[dot + 1 ..]);
     }
 
-    fn recordBatch(self: *Engine, B: i32, is_prefill: bool, compute_logits: bool) !void {
+    fn recordBatch(self: *Engine, n_seqs: i32, steps_per_seq: i32, write_snaps: bool, compute_logits: bool, fused_argmax: bool) !void {
+        const B: i32 = n_seqs * steps_per_seq;
         const dim: i32 = @intCast(self.cfg.dim);
         {
             var p_emb = self.tok_embeddings;
@@ -243,7 +284,7 @@ pub const Engine = struct {
             if (l.spec.mixer) |mixer| {
                 try types.wideReadNorm(self, l.attn_conn.read_logit, l.attn_norm, self.norm_buf, B);
                 switch (mixer) {
-                    .gdp => try self.recordGdp(l, B, dim, is_prefill),
+                    .gdp => try self.recordGdp(l, n_seqs, steps_per_seq, dim, write_snaps),
                     .sparse_mqa => try self.recordSparseMqa(l, B, dim),
                     else => {},
                 }
@@ -258,28 +299,24 @@ pub const Engine = struct {
                         try types.clampedRelu2(self, self.dense_inter, self.dense_inter, @as(i64, B) * inter);
                         try types.gemmFp8(self, l.dense_ffn.w2, self.dense_inter, self.ffn_out, B, dim, inter);
                     },
-                    .moe => try self.recordMoe(l, B, dim),
+                    .moe => try self.recordMoeWeights(&l.moe, B, dim),
                     else => {},
                 }
                 try types.wideWrite(self, self.ffn_out, l.ffn_conn, B);
             }
         }
 
+        // Always compute final readout + norm into norm_buf [B, dim] (needed for MTP hidden states).
+        try types.wideReadNorm(self, self.readout_logit, self.final_norm, self.norm_buf, B);
+        if (write_snaps) {
+            try self.cuda.dtodAsync(self.mtp.verify_base_h, self.norm_buf, @as(usize, @intCast(B)) * self.cfg.dim * 2, self.stream);
+        }
         if (!compute_logits) return;
-        const vocab: i32 = @intCast(self.cfg.vocab_size);
-        if (is_prefill) {
-            // Only compute logits for the final token row (row B - 1) of a prefill chunk.
-            try types.wideReadNorm(self, self.readout_logit, self.final_norm, self.norm_buf, B);
-            const last_row = self.norm_buf + @as(usize, @intCast(B - 1)) * self.cfg.dim * 2;
-            try types.gemmFp8(self, self.lm_head, last_row, self.logits_buf, 1, vocab, dim);
-            var pl = self.logits_buf;
-            var po = self.argmax_buf;
-            var pb: i32 = 1;
-            var pv = vocab;
-            var args = [_]?*anyopaque{ &pl, &po, &pb, &pv };
-            try self.cuda.launchOn(self.stream, self.k.argmax_bf16_batch, .{ 1, 1, 1 }, .{ 256, 1, 1 }, 0, &args);
+
+        if (fused_argmax) {
+            try mtp_mod.launchFusedLmHeadArgmax(self, self.norm_buf, self.argmax_buf, B);
         } else {
-            try types.wideReadNorm(self, self.readout_logit, self.final_norm, self.norm_buf, B);
+            const vocab: i32 = @intCast(self.cfg.vocab_size);
             try types.gemmFp8(self, self.lm_head, self.norm_buf, self.logits_buf, B, vocab, dim);
             var pl = self.logits_buf;
             var po = self.argmax_buf;
@@ -290,9 +327,11 @@ pub const Engine = struct {
         }
     }
 
-    fn recordGdp(self: *Engine, l: *const LayerWeights, B: i32, dim: i32, is_prefill: bool) !void {
+    fn recordGdp(self: *Engine, l: *const LayerWeights, n_seqs: i32, steps_per_seq: i32, dim: i32, write_snaps: bool) !void {
+        const B: i32 = n_seqs * steps_per_seq;
         const g = &l.gdp;
         const gp = &self.gdp_pools[l.gdp_pool_idx];
+        const sn = &self.mtp.snaps[l.gdp_pool_idx];
         const q_dim: i32 = @intCast(self.cfg.gdp.n_qk_heads * self.cfg.gdp.qk_head_dim);
         const k_dim: i32 = q_dim * @as(i32, @intCast(self.cfg.gdp.num_householder));
         const v_dim: i32 = @intCast(self.cfg.gdp.n_v_heads * self.cfg.gdp.v_head_dim * self.cfg.gdp.num_householder);
@@ -306,51 +345,35 @@ pub const Engine = struct {
         try types.gemmFp8(self, g.wo_gate, self.norm_buf, self.gdp_gate, B, o_dim, dim);
         try types.gemmBf16(self, g.w_decay, self.norm_buf, self.gdp_decay_logit, B, nh, dim);
         try types.gemmBf16(self, g.w_beta, self.norm_buf, self.gdp_beta_logit, B, nb, dim);
-        try types.conv1dSilu(self, self.gdp_q, gp.q_conv_pool, g.q_conv1d, self.gdp_q_c, B, q_dim, is_prefill);
-        try types.conv1dSilu(self, self.gdp_k, gp.k_conv_pool, g.k_conv1d, self.gdp_k_c, B, k_dim, is_prefill);
-        try types.conv1dSilu(self, self.gdp_v, gp.v_conv_pool, g.v_conv1d, self.gdp_v_c, B, v_dim, is_prefill);
-        {
-            var pd = self.gdp_decay_logit;
-            var pa = g.a_log;
-            var pb_dt = g.dt_bias;
-            var pg = self.gdp_g;
-            var pB = B;
-            var pnh = nh;
-            var args = [_]?*anyopaque{ &pd, &pa, &pb_dt, &pg, &pB, &pnh };
-            const total: u32 = @intCast(@as(usize, @intCast(B)) * self.cfg.gdp.n_v_heads);
-            try self.cuda.launchOn(self.stream, self.k.gdp_log_decay_batch, .{ (total + 255) / 256, 1, 1 }, .{ 256, 1, 1 }, 0, &args);
-        }
         {
             var ps = gp.s_pool;
-            var pq = self.gdp_q_c;
-            var pk = self.gdp_k_c;
-            var pv = self.gdp_v_c;
-            var pg = self.gdp_g;
-            var pbl = self.gdp_beta_logit;
-            var po = self.gdp_out;
-            var psl = self.d_slot_ids;
-            var pB = B;
-            var pnh: i32 = @intCast(self.cfg.gdp.n_qk_heads);
-            var pqk: i32 = @intCast(self.cfg.gdp.qk_head_dim);
-            var pvd: i32 = @intCast(self.cfg.gdp.v_head_dim);
-            var phh: i32 = @intCast(self.cfg.gdp.num_householder);
-            var pip: i32 = if (is_prefill) 1 else 0;
-            var args = [_]?*anyopaque{ &ps, &pq, &pk, &pv, &pg, &pbl, &po, &psl, &pB, &pnh, &pqk, &pvd, &phh, &pip };
-            const smem: u32 = ((1 + self.cfg.gdp.num_householder) * self.cfg.gdp.qk_head_dim + self.cfg.gdp.v_head_dim) * 4;
-            const gy: u32 = if (is_prefill) 1 else @intCast(B);
-            try self.cuda.launchOn(self.stream, self.k.gdp_step_batch, .{ self.cfg.gdp.n_qk_heads, gy, 1 }, .{ self.cfg.gdp.v_head_dim, 1, 1 }, smem, &args);
-        }
-        {
-            var px = self.gdp_out;
+            var pqc = gp.q_conv_pool;
+            var pkc = gp.k_conv_pool;
+            var pvc = gp.v_conv_pool;
+            var pss: CUdeviceptr = if (write_snaps) sn.s_snaps else 0;
+            var pqs: CUdeviceptr = if (write_snaps) sn.q_conv_snaps else 0;
+            var pks: CUdeviceptr = if (write_snaps) sn.k_conv_snaps else 0;
+            var pvs: CUdeviceptr = if (write_snaps) sn.v_conv_snaps else 0;
+            var pq = self.gdp_q;
+            var pk = self.gdp_k;
+            var pv = self.gdp_v;
             var pgate = self.gdp_gate;
-            var pw = g.o_norm;
+            var pdec = self.gdp_decay_logit;
+            var pbet = self.gdp_beta_logit;
+            var pqcw = g.q_conv1d;
+            var pkcw = g.k_conv1d;
+            var pvcw = g.v_conv1d;
+            var palog = g.a_log;
+            var pdtb = g.dt_bias;
+            var ponw = g.o_norm;
             var po = self.gdp_norm_out;
-            var pB = B;
-            var png: i32 = @intCast(self.cfg.gdp.n_v_heads);
-            var pgs: i32 = @intCast(self.cfg.gdp.v_head_dim);
+            var psl = self.d_seq_slots;
+            var pns = n_seqs;
+            var pst = steps_per_seq;
+            var pnh = nh;
             var peps: f32 = self.cfg.norm_eps;
-            var args = [_]?*anyopaque{ &px, &pgate, &pw, &po, &pB, &png, &pgs, &peps };
-            try self.cuda.launchOn(self.stream, self.k.gdp_gated_rms_norm_batch, .{ self.cfg.gdp.n_v_heads, @intCast(B), 1 }, .{ self.cfg.gdp.v_head_dim, 1, 1 }, 2 * self.cfg.gdp.v_head_dim * 4, &args);
+            var args = [_]?*anyopaque{ &ps, &pqc, &pkc, &pvc, &pss, &pqs, &pks, &pvs, &pq, &pk, &pv, &pgate, &pdec, &pbet, &pqcw, &pkcw, &pvcw, &palog, &pdtb, &ponw, &po, &psl, &pns, &pst, &pnh, &peps };
+            try self.cuda.launchOn(self.stream, self.k.gdp_chain_fused, .{ self.cfg.gdp.n_qk_heads, @intCast(n_seqs), 1 }, .{ 512, 1, 1 }, 0, &args);
         }
         try types.gemmFp8(self, g.wo, self.gdp_norm_out, self.mixer_out, B, dim, o_dim);
     }
@@ -360,7 +383,6 @@ pub const Engine = struct {
         const mp = &self.mqa_pools[l.mqa_pool_idx];
         const q_total: i32 = @intCast(self.cfg.n_heads * self.cfg.head_dim);
         const hd: i32 = @intCast(self.cfg.head_dim);
-
         try types.gemmFp8(self, m.wq, self.norm_buf, self.mqa_q, B, q_total, dim);
         try types.gemmFp8(self, m.wk, self.norm_buf, self.mqa_k, B, hd, dim);
         try types.gemmFp8(self, m.wv, self.norm_buf, self.mqa_v, B, hd, dim);
@@ -400,76 +422,8 @@ pub const Engine = struct {
         try types.gemmFp8(self, m.wo, self.mqa_out, self.mixer_out, B, dim, q_total);
     }
 
-    fn recordMoe(self: *Engine, l: *const LayerWeights, B: i32, dim: i32) !void {
-        const m = &l.moe;
-        const E: i32 = @intCast(self.cfg.moe.num_experts);
-        const topk: i32 = @intCast(self.cfg.moe.num_experts_per_tok);
-        const hidden_e: i32 = @intCast(self.cfg.moe.expert_hidden_dim);
-        const latent: i32 = @intCast(self.cfg.moe.expert_latent_dim);
-
-        try types.gemmFp8(self, m.shared_w1, self.ffn_in, self.dense_inter, B, hidden_e, dim);
-        try types.clampedRelu2(self, self.dense_inter, self.dense_inter, @as(i64, B) * hidden_e);
-        try types.gemmFp8(self, m.shared_w2, self.dense_inter, self.shared_out, B, dim, hidden_e);
-        try types.gemmF32(self, m.gate, self.shortcut_buf, self.router_logits, B, E, dim);
-        {
-            var pl = self.router_logits;
-            var pb = m.router_biases;
-            var pids = self.top_ids;
-            var pwts = self.top_weights;
-            var rows = B;
-            var pe = E;
-            var pk = topk;
-            var psc: f32 = self.cfg.moe.routed_scale;
-            var args = [_]?*anyopaque{ &pl, &pb, &pids, &pwts, &rows, &pe, &pk, &psc };
-            try self.cuda.launchOn(self.stream, self.k.router_topk, .{ @intCast(B), 1, 1 }, .{ 32, 1, 1 }, 0, &args);
-        }
-        try types.gemmFp8(self, m.down_proj, self.shortcut_buf, self.latent_in, B, latent, dim);
-        {
-            var px = self.latent_in;
-            var pc = m.w1_codes;
-            var ps = m.w1_scales;
-            var pids = self.top_ids;
-            var po = self.moe_inter;
-            var pB = B;
-            var ptk = topk;
-            var pn = hidden_e;
-            var pk = latent;
-            var psc: f32 = self.cfg.squared_relu_tanh_clamp_scale;
-            var pinv: f32 = 1.0 / psc;
-            var args = [_]?*anyopaque{ &px, &pc, &ps, &pids, &po, &pB, &ptk, &pn, &pk, &psc, &pinv };
-            try self.cuda.launchOn(self.stream, self.k.mxfp4_moe_w1_relu2_batch, .{ @intCast(@divTrunc(hidden_e + 3, 4)), @intCast(topk), @intCast(B) }, .{ 128, 1, 1 }, 0, &args);
-        }
-        {
-            var px = self.moe_inter;
-            var pc = m.w2_codes;
-            var ps = m.w2_scales;
-            var pids = self.top_ids;
-            var pwts = self.top_weights;
-            var po = self.latent_out;
-            var pB = B;
-            var pn = latent;
-            var pk = hidden_e;
-            var ptk = topk;
-            var args = [_]?*anyopaque{ &px, &pc, &ps, &pids, &pwts, &po, &pB, &pn, &pk, &ptk };
-            try self.cuda.launchOn(self.stream, self.k.mxfp4_moe_w2_accum_batch, .{ @intCast(@divTrunc(latent + 3, 4)), @intCast(B), 1 }, .{ 128, 1, 1 }, 0, &args);
-        }
-        {
-            var px = self.latent_out;
-            var pw = m.expert_norm;
-            var po = self.latent_norm;
-            var rows = B;
-            var pd = latent;
-            var peps: f32 = self.cfg.norm_eps;
-            var args = [_]?*anyopaque{ &px, &pw, &po, &rows, &pd, &peps };
-            try self.cuda.launchOn(self.stream, self.k.rms_norm, .{ @intCast(B), 1, 1 }, .{ 256, 1, 1 }, 256 * 4, &args);
-        }
-        try types.gemmFp8(self, m.up_proj, self.latent_norm, self.routed_out, B, dim, latent);
-        var pa = self.shared_out;
-        var pb = self.routed_out;
-        var po = self.ffn_out;
-        var pn: i64 = @as(i64, B) * dim;
-        var args = [_]?*anyopaque{ &pa, &pb, &po, &pn };
-        try self.cuda.launchOn(self.stream, self.k.add_bf16, .{ @intCast(@divTrunc(pn + 255, 256)), 1, 1 }, .{ 256, 1, 1 }, 0, &args);
+    pub fn recordMoeWeights(self: *Engine, m: *const types.MoeWeights, B: i32, dim: i32) !void {
+        return types.recordMoeWeights(self, m, B, dim);
     }
 
     pub fn forwardPrefill(
@@ -486,6 +440,10 @@ pub const Engine = struct {
         var h_tids: [MAX_PREFILL_CHUNK]i32 = undefined;
         var h_slots: [MAX_PREFILL_CHUNK]i32 = undefined;
         var h_pos: [MAX_PREFILL_CHUNK]i32 = undefined;
+        const seq_slot = [_]i32{@intCast(slot)};
+        const dim_bytes: usize = self.cfg.dim * 2;
+        try self.cuda.htodAsync(self.d_seq_slots, std.mem.sliceAsBytes(&seq_slot), self.stream);
+
         while (off < tokens.len) {
             const n = @min(MAX_PREFILL_CHUNK, tokens.len - off);
             const is_last = (off + n == tokens.len);
@@ -497,14 +455,29 @@ pub const Engine = struct {
             try self.cuda.htodAsync(self.d_token_ids, std.mem.sliceAsBytes(h_tids[0..n]), self.stream);
             try self.cuda.htodAsync(self.d_slot_ids, std.mem.sliceAsBytes(h_slots[0..n]), self.stream);
             try self.cuda.htodAsync(self.d_positions, std.mem.sliceAsBytes(h_pos[0..n]), self.stream);
-            try self.recordBatch(@intCast(n), true, is_last);
+            try self.recordBatch(1, @intCast(n), false, false, false);
+
+            // Warm MTP KV cache on [off .. off + n - 1] paired with next token [off+1 .. off+n].
+            if (self.mtp.w.loaded and n >= 2) {
+                const m_cnt = n - 1;
+                try self.cuda.htodAsync(self.mtp.d_mtp_tids, std.mem.sliceAsBytes(h_tids[1..n]), self.stream);
+                try self.cuda.htodAsync(self.mtp.d_mtp_slots, std.mem.sliceAsBytes(h_slots[0..m_cnt]), self.stream);
+                try self.cuda.htodAsync(self.mtp.d_mtp_pos, std.mem.sliceAsBytes(h_pos[0..m_cnt]), self.stream);
+                try self.cuda.dtodAsync(self.mtp.h_cur, self.norm_buf, m_cnt * dim_bytes, self.stream);
+                try mtp_mod.recordMtpLayer(self, self.mtp.h_cur, self.mtp.h_next, @intCast(m_cnt), false);
+            }
+
             if (is_last) {
+                const last_h = self.norm_buf + (n - 1) * dim_bytes;
+                try self.cuda.dtodAsync(self.mtp.slot_base_h + slot * dim_bytes, last_h, dim_bytes, self.stream);
                 if (temperature <= 0.0 or rng == null) {
+                    try mtp_mod.launchFusedLmHeadArgmax(self, last_h, self.argmax_buf, 1);
                     var next_id: i32 = 0;
                     try self.cuda.dtohAsync(std.mem.asBytes(&next_id), self.argmax_buf, self.stream);
                     try self.cuda.syncStream(self.stream);
                     last_tok = @intCast(next_id);
                 } else {
+                    try types.gemmFp8(self, self.lm_head, last_h, self.logits_buf, 1, @intCast(self.cfg.vocab_size), @intCast(self.cfg.dim));
                     const raw = try self.a.alloc(u16, self.cfg.vocab_size);
                     defer self.a.free(raw);
                     try self.cuda.dtohAsync(std.mem.sliceAsBytes(raw), self.logits_buf, self.stream);
@@ -515,6 +488,17 @@ pub const Engine = struct {
             off += n;
         }
         return last_tok;
+    }
+
+    pub fn forwardMtpBatch(
+        self: *Engine,
+        slots: []const i32,
+        cur_tokens: []const i32,
+        positions: []const i32,
+        out_tokens: *[MAX_VERIFY_SEQS][VERIFY_K]u32,
+        out_counts: *[MAX_VERIFY_SEQS]usize,
+    ) !void {
+        return mtp_mod.forwardMtpBatch(self, slots, cur_tokens, positions, out_tokens, out_counts);
     }
 
     pub fn forwardDecodeBatch(
@@ -529,10 +513,18 @@ pub const Engine = struct {
     ) !void {
         const B = slots.len;
         if (B == 0) return;
+        try self.cuda.htodAsync(self.d_seq_slots, std.mem.sliceAsBytes(slots), self.stream);
         try self.cuda.htodAsync(self.d_slot_ids, std.mem.sliceAsBytes(slots), self.stream);
         try self.cuda.htodAsync(self.d_token_ids, std.mem.sliceAsBytes(token_ids), self.stream);
         try self.cuda.htodAsync(self.d_positions, std.mem.sliceAsBytes(positions), self.stream);
         try cuda_api.check(self.cuda.cuGraphLaunch(self.decode_graphs[B - 1].?, self.stream));
+
+        // Keep per-slot base hidden state fresh for seamless B>=2 -> B==1 MTP-3 transitions.
+        const dim_bytes: usize = self.cfg.dim * 2;
+        for (0..B) |i| {
+            const sl: usize = @intCast(slots[i]);
+            try self.cuda.dtodAsync(self.mtp.slot_base_h + sl * dim_bytes, self.norm_buf + i * dim_bytes, dim_bytes, self.stream);
+        }
 
         var any_sampled = false;
         for (temps) |t| if (t > 0.0) {
@@ -546,7 +538,6 @@ pub const Engine = struct {
             for (0..B) |i| out_tokens[i] = @intCast(h_out[i]);
             return;
         }
-
         const vocab: usize = self.cfg.vocab_size;
         const raw = try self.a.alloc(u16, B * vocab);
         defer self.a.free(raw);
@@ -569,10 +560,11 @@ pub const Engine = struct {
         var rngs = [_]*std.Random.DefaultPrng{&dummy_rng};
         var out = [_]u32{0};
         if (!compute_logits) {
+            try self.cuda.htodAsync(self.d_seq_slots, std.mem.sliceAsBytes(&sl), self.stream);
             try self.cuda.htodAsync(self.d_slot_ids, std.mem.sliceAsBytes(&sl), self.stream);
             try self.cuda.htodAsync(self.d_token_ids, std.mem.sliceAsBytes(&tid), self.stream);
             try self.cuda.htodAsync(self.d_positions, std.mem.sliceAsBytes(&p), self.stream);
-            try self.recordBatch(1, false, false);
+            try self.recordBatch(1, 1, false, false, false);
             return 0;
         }
         try self.forwardDecodeBatch(&sl, &tid, &p, &t, &tp, &rngs, &out);

@@ -29,6 +29,7 @@ pub const Cuda = struct {
     cuMemcpyDtoH_v2: *const fn (*anyopaque, CUdeviceptr, usize) callconv(.c) CUresult,
     cuMemcpyHtoDAsync_v2: *const fn (CUdeviceptr, *const anyopaque, usize, CUstream) callconv(.c) CUresult,
     cuMemcpyDtoHAsync_v2: *const fn (*anyopaque, CUdeviceptr, usize, CUstream) callconv(.c) CUresult,
+    cuMemcpyDtoDAsync_v2: *const fn (CUdeviceptr, CUdeviceptr, usize, CUstream) callconv(.c) CUresult,
     cuStreamCreate: *const fn (*CUstream, c_uint) callconv(.c) CUresult,
     cuStreamDestroy_v2: *const fn (CUstream) callconv(.c) CUresult,
     cuStreamSynchronize: *const fn (CUstream) callconv(.c) CUresult,
@@ -74,6 +75,7 @@ pub const Cuda = struct {
             .cuMemcpyDtoH_v2 = lib.lookup(@TypeOf(@as(Cuda, undefined).cuMemcpyDtoH_v2), "cuMemcpyDtoH_v2") orelse return error.MissingCudaSymbol,
             .cuMemcpyHtoDAsync_v2 = lib.lookup(@TypeOf(@as(Cuda, undefined).cuMemcpyHtoDAsync_v2), "cuMemcpyHtoDAsync_v2") orelse return error.MissingCudaSymbol,
             .cuMemcpyDtoHAsync_v2 = lib.lookup(@TypeOf(@as(Cuda, undefined).cuMemcpyDtoHAsync_v2), "cuMemcpyDtoHAsync_v2") orelse return error.MissingCudaSymbol,
+            .cuMemcpyDtoDAsync_v2 = lib.lookup(@TypeOf(@as(Cuda, undefined).cuMemcpyDtoDAsync_v2), "cuMemcpyDtoDAsync_v2") orelse return error.MissingCudaSymbol,
             .cuStreamCreate = lib.lookup(@TypeOf(@as(Cuda, undefined).cuStreamCreate), "cuStreamCreate") orelse return error.MissingCudaSymbol,
             .cuStreamDestroy_v2 = lib.lookup(@TypeOf(@as(Cuda, undefined).cuStreamDestroy_v2), "cuStreamDestroy_v2") orelse return error.MissingCudaSymbol,
             .cuStreamSynchronize = lib.lookup(@TypeOf(@as(Cuda, undefined).cuStreamSynchronize), "cuStreamSynchronize") orelse return error.MissingCudaSymbol,
@@ -153,6 +155,10 @@ pub const Cuda = struct {
 
     pub fn dtohAsync(self: *const Cuda, dst: []u8, src: CUdeviceptr, s: CUstream) !void {
         try check(self.cuMemcpyDtoHAsync_v2(dst.ptr, src, dst.len, s));
+    }
+
+    pub fn dtodAsync(self: *const Cuda, dst: CUdeviceptr, src: CUdeviceptr, bytes: usize, s: CUstream) !void {
+        try check(self.cuMemcpyDtoDAsync_v2(dst, src, bytes, s));
     }
 
     pub fn launchOn(

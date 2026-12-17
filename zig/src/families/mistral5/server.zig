@@ -147,6 +147,17 @@ fn sendJson(a: Allocator, fd: c_int, status: []const u8, body: []const u8) !void
     try writeAll(fd, body);
 }
 
+fn sendText(a: Allocator, fd: c_int, status: []const u8, body: []const u8) !void {
+    const hdr = try std.fmt.allocPrint(
+        a,
+        "HTTP/1.1 {s}\r\nContent-Type: text/plain; version=0.0.4\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n",
+        .{ status, body.len },
+    );
+    defer a.free(hdr);
+    try writeAll(fd, hdr);
+    try writeAll(fd, body);
+}
+
 fn sendSseHeaders(fd: c_int) !void {
     try writeAll(
         fd,
@@ -196,13 +207,34 @@ fn handleConn(
     const body = if (body_start <= raw.len) raw[body_start..] else "";
 
     if (std.mem.eql(u8, method, "GET") and (std.mem.eql(u8, path, "/health") or std.mem.eql(u8, path, "/healthz"))) {
-        return sendJson(a, fd, "200 OK", "{\"status\":\"ok\"}");
+        const st = shared.sched.snapshotStats();
+        const pool_toks: u64 = @as(u64, shared.eng.num_slots) * shared.eng.max_seq;
+        const free_toks: u64 = if (pool_toks > st.used_kv_tokens) pool_toks - st.used_kv_tokens else 0;
+        const resp = try std.fmt.allocPrint(
+            a,
+            "{{\"status\":\"ok\",\"model\":\"{s}\",\"context_length\":{d},\"max_model_len\":{d},\"lanes\":{d},\"requests_running\":{d},\"requests_waiting\":{d},\"pool_tokens\":{d},\"pool_free_tokens\":{d},\"completion_tokens_total\":{d},\"decode_seconds_total\":{d:.6},\"prompt_tokens_total\":{d},\"prefill_seconds_total\":{d:.6},\"drafted_total\":{d},\"accepted_total\":{d},\"live\":{{\"connections\":{d},\"waiting\":{d},\"decode_tokens_per_second\":{d:.2},\"prefill_tokens_per_second\":{d:.2}}}}}",
+            .{ MODEL_ID, shared.eng.max_seq, shared.eng.max_seq, shared.eng.num_slots, st.running, st.waiting, pool_toks, free_toks, st.completion_tokens_total, st.decode_seconds_total, st.prompt_tokens_total, st.prefill_seconds_total, st.drafted_total, st.accepted_total, st.running, st.waiting, st.live_decode_tps, st.live_prefill_tps },
+        );
+        defer a.free(resp);
+        return sendJson(a, fd, "200 OK", resp);
+    }
+    if (std.mem.eql(u8, method, "GET") and (std.mem.eql(u8, path, "/metrics") or std.mem.eql(u8, path, "/v1/metrics"))) {
+        const st = shared.sched.snapshotStats();
+        const pool_toks: f64 = @floatFromInt(@as(u64, shared.eng.num_slots) * shared.eng.max_seq);
+        const kv_ratio: f64 = if (pool_toks > 0.0) @as(f64, @floatFromInt(st.used_kv_tokens)) / pool_toks else 0.0;
+        const body_txt = try std.fmt.allocPrint(
+            a,
+            "tensorfold:generation_tokens_total {d}\ntensorfold:request_decode_seconds_sum {d:.6}\ntensorfold:prompt_tokens_total {d}\ntensorfold:request_prefill_seconds_sum {d:.6}\ntensorfold:mtp_drafted_total {d}\ntensorfold:mtp_accepted_total {d}\ntensorfold:num_requests_running {d}\ntensorfold:num_requests_waiting {d}\ntensorfold:kv_cache_usage_ratio {d:.6}\n",
+            .{ st.completion_tokens_total, st.decode_seconds_total, st.prompt_tokens_total, st.prefill_seconds_total, st.drafted_total, st.accepted_total, st.running, st.waiting, kv_ratio },
+        );
+        defer a.free(body_txt);
+        return sendText(a, fd, "200 OK", body_txt);
     }
     if (std.mem.eql(u8, method, "GET") and std.mem.eql(u8, path, "/v1/models")) {
         const resp = try std.fmt.allocPrint(
             a,
-            "{{\"object\":\"list\",\"data\":[{{\"id\":\"{s}\",\"object\":\"model\",\"owned_by\":\"mistralai\",\"max_model_len\":{d}}}]}}",
-            .{ MODEL_ID, shared.eng.max_seq },
+            "{{\"object\":\"list\",\"data\":[{{\"id\":\"{s}\",\"object\":\"model\",\"owned_by\":\"tensorfold\",\"arch\":\"mistral5\",\"context_length\":{d},\"max_model_len\":{d}}}]}}",
+            .{ MODEL_ID, shared.eng.max_seq, shared.eng.max_seq },
         );
         defer a.free(resp);
         return sendJson(a, fd, "200 OK", resp);

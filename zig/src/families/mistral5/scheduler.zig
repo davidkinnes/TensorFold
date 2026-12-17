@@ -74,6 +74,52 @@ pub const Scheduler = struct {
     pending: std.ArrayList(*ReqState) = .empty,
     active: []?*ReqState,
     stop_flag: bool = false,
+    prompt_tokens_total: u64 = 0,
+    prefill_ns_total: u64 = 0,
+    completion_tokens_total: u64 = 0,
+    decode_ns_total: u64 = 0,
+    drafted_total: u64 = 0,
+    accepted_total: u64 = 0,
+    last_decode_tps: f64 = 0.0,
+    last_prefill_tps: f64 = 0.0,
+
+    pub const Stats = struct {
+        running: usize,
+        waiting: usize,
+        used_kv_tokens: u64,
+        prompt_tokens_total: u64,
+        prefill_seconds_total: f64,
+        completion_tokens_total: u64,
+        decode_seconds_total: f64,
+        drafted_total: u64,
+        accepted_total: u64,
+        live_decode_tps: f64,
+        live_prefill_tps: f64,
+    };
+
+    pub fn snapshotStats(self: *Scheduler) Stats {
+        self.mu.lockUncancelable(self.io);
+        defer self.mu.unlock(self.io);
+        var running: usize = 0;
+        var used_kv: u64 = 0;
+        for (self.active) |mreq| if (mreq) |r| {
+            running += 1;
+            used_kv += r.pos;
+        };
+        return .{
+            .running = running,
+            .waiting = self.pending.items.len,
+            .used_kv_tokens = used_kv,
+            .prompt_tokens_total = self.prompt_tokens_total,
+            .prefill_seconds_total = @as(f64, @floatFromInt(self.prefill_ns_total)) / 1e9,
+            .completion_tokens_total = self.completion_tokens_total,
+            .decode_seconds_total = @as(f64, @floatFromInt(self.decode_ns_total)) / 1e9,
+            .drafted_total = self.drafted_total,
+            .accepted_total = self.accepted_total,
+            .live_decode_tps = if (running > 0) self.last_decode_tps else 0.0,
+            .live_prefill_tps = self.last_prefill_tps,
+        };
+    }
 
     pub fn init(a: Allocator, io: std.Io, eng: *engine_mod.Engine) !Scheduler {
         const active = try a.alloc(?*ReqState, eng.num_slots);
@@ -115,6 +161,14 @@ pub const Scheduler = struct {
                 req.decode_start_ns = @intCast(t1.nanoseconds);
                 req.pos = @intCast(req.prompt_ids.len);
                 req.next_tok = first_tok;
+                {
+                    self.mu.lockUncancelable(self.io);
+                    defer self.mu.unlock(self.io);
+                    self.prompt_tokens_total += req.prompt_ids.len;
+                    self.prefill_ns_total += @intCast(@max(req.prefill_ns, 1));
+                    self.completion_tokens_total += 1;
+                    self.last_prefill_tps = @as(f64, @floatFromInt(req.prompt_ids.len)) / (@as(f64, @floatFromInt(@max(req.prefill_ns, 1))) / 1e9);
+                }
 
                 if (first_tok == chat_mod.Special.eos or req.max_tokens == 0) {
                     req.decode_end_ns = @intCast(t1.nanoseconds);
@@ -177,7 +231,85 @@ pub const Scheduler = struct {
             }
             if (B == 0) continue;
 
-            // 3. Single batched M=B CUDA Graph decode step across all active slots.
+            // 3. Adaptive: MTP-3 at B==1 (maximizes 1x tok/s), plain batched M=B at B>=2 (maximizes 2x-8x agg tok/s).
+            var all_greedy = self.eng.mtp.w.loaded and B == 1;
+            if (all_greedy) {
+                for (0..B) |i| {
+                    if (temps[i] > 0.0 or pos_arr[i] < 1 or pos_arr[i] + @as(i32, @intCast(engine_mod.VERIFY_K)) >= @as(i32, @intCast(self.eng.max_seq))) {
+                        all_greedy = false;
+                        break;
+                    }
+                }
+            }
+
+            if (all_greedy) {
+                var spec_toks: [engine_mod.MAX_VERIFY_SEQS][engine_mod.VERIFY_K]u32 = undefined;
+                var spec_cnts: [engine_mod.MAX_VERIFY_SEQS]usize = undefined;
+                const td_s = std.Io.Clock.awake.now(self.io);
+                self.eng.forwardMtpBatch(
+                    slots[0..B],
+                    tids[0..B],
+                    pos_arr[0..B],
+                    &spec_toks,
+                    &spec_cnts,
+                ) catch {
+                    for (0..B) |i| {
+                        reqs[i].markDone("error", true);
+                        self.releaseSlot(reqs[i].slot);
+                    }
+                    continue;
+                };
+                const td_e = std.Io.Clock.awake.now(self.io);
+                const round_ns: u64 = @intCast(@max(td_e.nanoseconds - td_s.nanoseconds, 1));
+                const now_ns: i64 = @intCast(td_e.nanoseconds);
+                var round_toks: u64 = 0;
+                var round_acc: u64 = 0;
+                for (0..B) |i| {
+                    round_toks += spec_cnts[i];
+                    round_acc += spec_cnts[i] - 1;
+                }
+                {
+                    self.mu.lockUncancelable(self.io);
+                    defer self.mu.unlock(self.io);
+                    self.completion_tokens_total += round_toks;
+                    self.decode_ns_total += round_ns;
+                    self.drafted_total += @as(u64, B) * engine_mod.MTP_DEPTH;
+                    self.accepted_total += round_acc;
+                    self.last_decode_tps = @as(f64, @floatFromInt(round_toks)) / (@as(f64, @floatFromInt(round_ns)) / 1e9);
+                }
+                for (0..B) |i| {
+                    const r = reqs[i];
+                    const cnt = spec_cnts[i];
+                    for (0..cnt) |k| {
+                        const tok = spec_toks[i][k];
+                        r.pos += 1;
+                        r.next_tok = tok;
+                        if (tok == chat_mod.Special.eos) {
+                            r.decode_end_ns = now_ns;
+                            r.markDone("stop", false);
+                            self.releaseSlot(r.slot);
+                            break;
+                        }
+                        r.generated += 1;
+                        r.pushToken(tok) catch {
+                            r.decode_end_ns = now_ns;
+                            r.markDone("error", true);
+                            self.releaseSlot(r.slot);
+                            break;
+                        };
+                        if (r.generated >= r.max_tokens or r.pos >= self.eng.max_seq) {
+                            r.decode_end_ns = now_ns;
+                            r.markDone("length", false);
+                            self.releaseSlot(r.slot);
+                            break;
+                        }
+                    }
+                }
+                continue;
+            }
+
+            // Fallback: plain batched M=B CUDA Graph decode step across all active slots.
+            const tp_s = std.Io.Clock.awake.now(self.io);
             self.eng.forwardDecodeBatch(
                 slots[0..B],
                 tids[0..B],
@@ -194,7 +326,16 @@ pub const Scheduler = struct {
                 continue;
             };
 
-            const now_ns: i64 = @intCast(std.Io.Clock.awake.now(self.io).nanoseconds);
+            const tp_e = std.Io.Clock.awake.now(self.io);
+            const p_ns: u64 = @intCast(@max(tp_e.nanoseconds - tp_s.nanoseconds, 1));
+            {
+                self.mu.lockUncancelable(self.io);
+                defer self.mu.unlock(self.io);
+                self.completion_tokens_total += B;
+                self.decode_ns_total += p_ns;
+                self.last_decode_tps = @as(f64, @floatFromInt(B)) / (@as(f64, @floatFromInt(p_ns)) / 1e9);
+            }
+            const now_ns: i64 = @intCast(tp_e.nanoseconds);
             for (0..B) |i| {
                 const r = reqs[i];
                 const tok = out_toks[i];

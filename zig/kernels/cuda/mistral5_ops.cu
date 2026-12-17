@@ -350,3 +350,4 @@ __global__ void tf_ml5_gdp_gated_rms_norm(
 
 #include "mistral5_moe.cuh"
 #include "mistral5_batch.cuh"
+#include "mistral5_fast.cuh"

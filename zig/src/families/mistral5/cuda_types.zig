@@ -22,18 +22,21 @@ pub const Kernels = struct {
     rms_norm: CUfunction,
     clamped_relu2: CUfunction,
     quantize_bf16_to_fp8: CUfunction,
-    fp8_gemm_batch: CUfunction,
+    fp8_gemm_n2: CUfunction,
+    fp8_lm_head_argmax_part: CUfunction,
+    argmax_reduce: CUfunction,
     bf16_gemm_batch: CUfunction,
     bf16_gemm_batch_f32out: CUfunction,
     router_topk: CUfunction,
     mxfp4_moe_w1_relu2_batch: CUfunction,
     mxfp4_moe_w2_accum_batch: CUfunction,
-    gdp_conv1d_silu_batch: CUfunction,
-    gdp_log_decay_batch: CUfunction,
-    gdp_step_batch: CUfunction,
-    gdp_gated_rms_norm_batch: CUfunction,
+    gdp_chain_fused: CUfunction,
+    gdp_rollback_snap: CUfunction,
     kv_write_fp8_batch: CUfunction,
     sparse_mqa_fp8_batch: CUfunction,
+    mtp_prep_input: CUfunction,
+    mtp_advance_step: CUfunction,
+    add_rms_norm: CUfunction,
     add_bf16: CUfunction,
     argmax_bf16_batch: CUfunction,
 
@@ -47,18 +50,21 @@ pub const Kernels = struct {
             .rms_norm = try c.getFn(mod, "tf_ml5_rms_norm"),
             .clamped_relu2 = try c.getFn(mod, "tf_ml5_clamped_relu2"),
             .quantize_bf16_to_fp8 = try c.getFn(mod, "tf_ml5_quantize_bf16_to_fp8"),
-            .fp8_gemm_batch = try c.getFn(mod, "tf_ml5_fp8_gemm_batch"),
+            .fp8_gemm_n2 = try c.getFn(mod, "tf_ml5_fp8_gemm_n2"),
+            .fp8_lm_head_argmax_part = try c.getFn(mod, "tf_ml5_fp8_lm_head_argmax_part"),
+            .argmax_reduce = try c.getFn(mod, "tf_ml5_argmax_reduce"),
             .bf16_gemm_batch = try c.getFn(mod, "tf_ml5_bf16_gemm_batch"),
             .bf16_gemm_batch_f32out = try c.getFn(mod, "tf_ml5_bf16_gemm_batch_f32out"),
             .router_topk = try c.getFn(mod, "tf_ml5_router_topk"),
             .mxfp4_moe_w1_relu2_batch = try c.getFn(mod, "tf_ml5_mxfp4_moe_w1_relu2_batch"),
             .mxfp4_moe_w2_accum_batch = try c.getFn(mod, "tf_ml5_mxfp4_moe_w2_accum_batch"),
-            .gdp_conv1d_silu_batch = try c.getFn(mod, "tf_ml5_gdp_conv1d_silu_batch"),
-            .gdp_log_decay_batch = try c.getFn(mod, "tf_ml5_gdp_log_decay_batch"),
-            .gdp_step_batch = try c.getFn(mod, "tf_ml5_gdp_step_batch"),
-            .gdp_gated_rms_norm_batch = try c.getFn(mod, "tf_ml5_gdp_gated_rms_norm_batch"),
+            .gdp_chain_fused = try c.getFn(mod, "tf_ml5_gdp_chain_fused"),
+            .gdp_rollback_snap = try c.getFn(mod, "tf_ml5_gdp_rollback_snap"),
             .kv_write_fp8_batch = try c.getFn(mod, "tf_ml5_kv_write_fp8_batch"),
             .sparse_mqa_fp8_batch = try c.getFn(mod, "tf_ml5_sparse_mqa_fp8_batch"),
+            .mtp_prep_input = try c.getFn(mod, "tf_ml5_mtp_prep_input"),
+            .mtp_advance_step = try c.getFn(mod, "tf_ml5_mtp_advance_step"),
+            .add_rms_norm = try c.getFn(mod, "tf_ml5_add_rms_norm"),
             .add_bf16 = try c.getFn(mod, "tf_ml5_add_bf16"),
             .argmax_bf16_batch = try c.getFn(mod, "tf_ml5_argmax_bf16_batch"),
         };
@@ -275,7 +281,7 @@ pub fn allocRuntimeBuffers(self: anytype) !void {
     self.latent_out = try self.trackAlloc(mb * latent * 2);
     self.latent_norm = try self.trackAlloc(mb * latent * 2);
     self.logits_buf = try self.trackAlloc(ns * @as(usize, cfg.vocab_size) * 2);
-    self.argmax_buf = try self.trackAlloc(ns * 4);
+    self.argmax_buf = try self.trackAlloc(mb * 4);
 }
 
 pub fn loadShards(eng: anytype, io: std.Io, dir: []const u8) !void {
@@ -435,7 +441,7 @@ pub fn gemmFp8(eng: anytype, lin: Fp8Linear, x: CUdeviceptr, y: CUdeviceptr, B: 
     var pn = N;
     var pk = K;
     var args = [_]?*anyopaque{ &pw, &psc, &px, &py, &pb, &pn, &pk };
-    try eng.cuda.launchOn(eng.stream, eng.k.fp8_gemm_batch, .{ @intCast(@divTrunc(N + 3, 4)), @intCast(@divTrunc(B + 7, 8)), 1 }, .{ 128, 1, 1 }, 0, &args);
+    try eng.cuda.launchOn(eng.stream, eng.k.fp8_gemm_n2, .{ @intCast(@divTrunc(N + 3, 4)), @intCast(@divTrunc(B + 15, 16)), 1 }, .{ 128, 1, 1 }, 0, &args);
 }
 
 pub fn gemmBf16(eng: anytype, w: CUdeviceptr, x: CUdeviceptr, y: CUdeviceptr, B: i32, N: i32, K: i32) !void {
@@ -487,20 +493,6 @@ pub fn wideWrite(eng: anytype, update: CUdeviceptr, conn: WideConnWeights, B: i3
     try eng.cuda.launchOn(eng.stream, eng.k.wide_write, .{ (total + 255) / 256, 1, 1 }, .{ 256, 1, 1 }, 0, &args);
 }
 
-pub fn conv1dSilu(eng: anytype, x: CUdeviceptr, pool: CUdeviceptr, w: CUdeviceptr, out: CUdeviceptr, B: i32, C: i32, is_prefill: bool) !void {
-    var px = x;
-    var pp = pool;
-    var pw = w;
-    var po = out;
-    var ps = eng.d_slot_ids;
-    var pb = B;
-    var pc = C;
-    var pip: i32 = if (is_prefill) 1 else 0;
-    var args = [_]?*anyopaque{ &px, &pp, &pw, &po, &ps, &pb, &pc, &pip };
-    const gy: u32 = if (is_prefill) 1 else @intCast(B);
-    try eng.cuda.launchOn(eng.stream, eng.k.gdp_conv1d_silu_batch, .{ @intCast(@divTrunc(C + 255, 256)), gy, 1 }, .{ 256, 1, 1 }, 0, &args);
-}
-
 pub fn clampedRelu2(eng: anytype, x: CUdeviceptr, out: CUdeviceptr, n: i64) !void {
     var px = x;
     var po = out;
@@ -509,4 +501,75 @@ pub fn clampedRelu2(eng: anytype, x: CUdeviceptr, out: CUdeviceptr, n: i64) !voi
     var inv: f32 = 1.0 / sc;
     var args = [_]?*anyopaque{ &px, &po, &pn, &sc, &inv };
     try eng.cuda.launchOn(eng.stream, eng.k.clamped_relu2, .{ @intCast(@divTrunc(n + 255, 256)), 1, 1 }, .{ 256, 1, 1 }, 0, &args);
+}
+
+pub fn recordMoeWeights(self: anytype, m: *const MoeWeights, B: i32, dim: i32) !void {
+    const E: i32 = @intCast(self.cfg.moe.num_experts);
+    const topk: i32 = @intCast(self.cfg.moe.num_experts_per_tok);
+    const hidden_e: i32 = @intCast(self.cfg.moe.expert_hidden_dim);
+    const latent: i32 = @intCast(self.cfg.moe.expert_latent_dim);
+
+    try gemmFp8(self, m.shared_w1, self.ffn_in, self.dense_inter, B, hidden_e, dim);
+    try clampedRelu2(self, self.dense_inter, self.dense_inter, @as(i64, B) * hidden_e);
+    try gemmFp8(self, m.shared_w2, self.dense_inter, self.shared_out, B, dim, hidden_e);
+    try gemmF32(self, m.gate, self.shortcut_buf, self.router_logits, B, E, dim);
+    {
+        var pl = self.router_logits;
+        var pb = m.router_biases;
+        var pids = self.top_ids;
+        var pwts = self.top_weights;
+        var rows = B;
+        var pe = E;
+        var pk = topk;
+        var psc: f32 = self.cfg.moe.routed_scale;
+        var args = [_]?*anyopaque{ &pl, &pb, &pids, &pwts, &rows, &pe, &pk, &psc };
+        try self.cuda.launchOn(self.stream, self.k.router_topk, .{ @intCast(B), 1, 1 }, .{ 32, 1, 1 }, 0, &args);
+    }
+    try gemmFp8(self, m.down_proj, self.shortcut_buf, self.latent_in, B, latent, dim);
+    {
+        var px = self.latent_in;
+        var pc = m.w1_codes;
+        var ps = m.w1_scales;
+        var pids = self.top_ids;
+        var po = self.moe_inter;
+        var pB = B;
+        var ptk = topk;
+        var pn = hidden_e;
+        var pk = latent;
+        var psc: f32 = self.cfg.squared_relu_tanh_clamp_scale;
+        var pinv: f32 = 1.0 / psc;
+        var args = [_]?*anyopaque{ &px, &pc, &ps, &pids, &po, &pB, &ptk, &pn, &pk, &psc, &pinv };
+        try self.cuda.launchOn(self.stream, self.k.mxfp4_moe_w1_relu2_batch, .{ @intCast(@divTrunc(hidden_e + 3, 4)), @intCast(topk), @intCast(B) }, .{ 128, 1, 1 }, 0, &args);
+    }
+    {
+        var px = self.moe_inter;
+        var pc = m.w2_codes;
+        var ps = m.w2_scales;
+        var pids = self.top_ids;
+        var pwts = self.top_weights;
+        var po = self.latent_out;
+        var pB = B;
+        var pn = latent;
+        var pk = hidden_e;
+        var ptk = topk;
+        var args = [_]?*anyopaque{ &px, &pc, &ps, &pids, &pwts, &po, &pB, &pn, &pk, &ptk };
+        try self.cuda.launchOn(self.stream, self.k.mxfp4_moe_w2_accum_batch, .{ @intCast(@divTrunc(latent + 3, 4)), @intCast(B), 1 }, .{ 128, 1, 1 }, 0, &args);
+    }
+    {
+        var px = self.latent_out;
+        var pw = m.expert_norm;
+        var po = self.latent_norm;
+        var rows = B;
+        var pd = latent;
+        var peps: f32 = self.cfg.norm_eps;
+        var args = [_]?*anyopaque{ &px, &pw, &po, &rows, &pd, &peps };
+        try self.cuda.launchOn(self.stream, self.k.rms_norm, .{ @intCast(B), 1, 1 }, .{ 256, 1, 1 }, 256 * 4, &args);
+    }
+    try gemmFp8(self, m.up_proj, self.latent_norm, self.routed_out, B, dim, latent);
+    var pa = self.shared_out;
+    var pb = self.routed_out;
+    var po = self.ffn_out;
+    var pn: i64 = @as(i64, B) * dim;
+    var args = [_]?*anyopaque{ &pa, &pb, &po, &pn };
+    try self.cuda.launchOn(self.stream, self.k.add_bf16, .{ @intCast(@divTrunc(pn + 255, 256)), 1, 1 }, .{ 256, 1, 1 }, 0, &args);
 }
