@@ -206,24 +206,26 @@ fn handleConn(
     const body_start = (std.mem.indexOf(u8, raw, "\r\n\r\n") orelse raw.len) + 4;
     const body = if (body_start <= raw.len) raw[body_start..] else "";
 
+    // No cumulative totals here, as upstream: a dashboard that finds them in /health skips the /metrics scrape.
     if (std.mem.eql(u8, method, "GET") and (std.mem.eql(u8, path, "/health") or std.mem.eql(u8, path, "/healthz"))) {
         const st = shared.sched.snapshotStats();
         const pool_toks: u64 = @as(u64, shared.eng.num_slots) * shared.eng.max_seq;
         const free_toks: u64 = if (pool_toks > st.used_kv_tokens) pool_toks - st.used_kv_tokens else 0;
         const resp = try std.fmt.allocPrint(
             a,
-            "{{\"status\":\"ok\",\"model\":\"{s}\",\"model_ids\":[\"{s}\"],\"max_batch_size\":{d},\"warming\":false,\"backend\":\"cuda\",\"device\":\"NVIDIA GB10\",\"context_length\":{d},\"max_model_len\":{d},\"lanes\":{d},\"requests_running\":{d},\"requests_waiting\":{d},\"streams\":{{\"decoding\":{d},\"prefilling\":{d},\"paused\":0}},\"pool_tokens\":{d},\"pool_free_tokens\":{d},\"completion_tokens_total\":{d},\"decode_seconds_total\":{d:.6},\"prompt_tokens_total\":{d},\"prefill_seconds_total\":{d:.6},\"drafted_total\":{d},\"accepted_total\":{d},\"live\":{{\"connections\":{d},\"waiting\":{d},\"decode_tokens_per_second\":{d:.2},\"prefill_tokens_per_second\":{d:.2}}}}}",
-            .{ MODEL_ID, MODEL_ID, shared.eng.num_slots, shared.eng.max_seq, shared.eng.max_seq, shared.eng.num_slots, st.running, st.waiting, st.decoding, st.prefilling, pool_toks, free_toks, st.completion_tokens_total, st.decode_seconds_total, st.prompt_tokens_total, st.prefill_seconds_total, st.drafted_total, st.accepted_total, st.running, st.waiting, st.live_decode_tps, st.live_prefill_tps },
+            "{{\"status\":\"ok\",\"model\":\"{s}\",\"model_ids\":[\"{s}\"],\"max_batch_size\":{d},\"warming\":false,\"backend\":\"cuda\",\"device\":\"NVIDIA GB10\",\"context_length\":{d},\"max_model_len\":{d},\"lanes\":{d},\"requests_running\":{d},\"requests_waiting\":{d},\"streams\":{{\"decoding\":{d},\"prefilling\":{d},\"paused\":0}},\"pool_tokens\":{d},\"pool_free_tokens\":{d},\"live\":{{\"connections\":{d},\"waiting\":{d},\"decode_tokens_per_second\":{d:.1},\"prefill_tokens_per_second\":{d:.1}}}}}",
+            .{ MODEL_ID, MODEL_ID, shared.eng.num_slots, shared.eng.max_seq, shared.eng.max_seq, shared.eng.num_slots, st.running, st.waiting, st.decoding, st.prefilling, pool_toks, free_toks, st.running, st.waiting, st.live_decode_tps, st.live_prefill_tps },
         );
         defer a.free(resp);
         return sendJson(a, fd, "200 OK", resp);
     }
     if (std.mem.eql(u8, method, "GET") and std.mem.eql(u8, path, "/v1/load")) {
         const st = shared.sched.snapshotStats();
+        const pf_comp = st.prompt_tokens_total -| st.prefill_cache_tokens_total;
         const resp = try std.fmt.allocPrint(
             a,
-            "{{\"model\":\"{s}\",\"parked\":false,\"lanes\":{d},\"running\":{d},\"waiting\":{d},\"requests_started\":{d},\"tokens\":{{\"prefill_compute\":{d},\"prefill_cache\":0,\"decode\":{d}}}}}",
-            .{ MODEL_ID, shared.eng.num_slots, st.running, st.waiting, st.requests_started, st.prompt_tokens_total, st.completion_tokens_total },
+            "{{\"model\":\"{s}\",\"parked\":false,\"lanes\":{d},\"running\":{d},\"waiting\":{d},\"requests_started\":{d},\"tokens\":{{\"prefill_compute\":{d},\"prefill_cache\":{d},\"decode\":{d}}},\"busy_us\":{{\"prefill\":{d},\"decode\":{d}}}}}",
+            .{ MODEL_ID, shared.eng.num_slots, st.running, st.waiting, st.requests_started, pf_comp, st.prefill_cache_tokens_total, st.completion_tokens_total, @as(u64, @intFromFloat(st.prefill_seconds_total * 1e6)), @as(u64, @intFromFloat(st.decode_seconds_total * 1e6)) },
         );
         defer a.free(resp);
         return sendJson(a, fd, "200 OK", resp);
@@ -232,10 +234,40 @@ fn handleConn(
         const st = shared.sched.snapshotStats();
         const pool_toks: f64 = @floatFromInt(@as(u64, shared.eng.num_slots) * shared.eng.max_seq);
         const kv_ratio: f64 = if (pool_toks > 0.0) @as(f64, @floatFromInt(st.used_kv_tokens)) / pool_toks else 0.0;
+        const pf_comp = st.prompt_tokens_total -| st.prefill_cache_tokens_total;
+        const f = st.fin;
+        const sec = struct {
+            fn of(ns: u64) f64 {
+                return @as(f64, @floatFromInt(ns)) / 1e9;
+            }
+        }.of;
+        // Upstream TensorFold's series names and meanings: the token and time totals move when a request finishes,
+        // scheduler_tokens_total as the work happens, and the two rates are the 2 s live figures /health reports.
         const body_txt = try std.fmt.allocPrint(
             a,
-            "tensorfold:generation_tokens_total {d}\ntensorfold:request_decode_seconds_sum {d:.6}\ntensorfold:prompt_tokens_total {d}\ntensorfold:request_prefill_seconds_sum {d:.6}\ntensorfold:mtp_drafted_total {d}\ntensorfold:mtp_accepted_total {d}\ntensorfold:num_requests_running {d}\ntensorfold:num_requests_waiting {d}\ntensorfold:kv_cache_usage_ratio {d:.6}\n",
-            .{ st.completion_tokens_total, st.decode_seconds_total, st.prompt_tokens_total, st.prefill_seconds_total, st.drafted_total, st.accepted_total, st.running, st.waiting, kv_ratio },
+            "tensorfold:lanes {d}\ntensorfold:requests_running {d}\ntensorfold:requests_waiting {d}\ntensorfold:requests_started_total {d}\n" ++
+                "tensorfold:generation_tokens_running {d}\ntensorfold:generation_tokens_total {d}\n" ++
+                "tensorfold:prompt_tokens_total {d}\ntensorfold:prompt_tokens_cached_total {d}\n" ++
+                "tensorfold:request_prefill_seconds_sum {d:.6}\ntensorfold:request_prefill_seconds_count {d}\n" ++
+                "tensorfold:request_decode_seconds_sum {d:.6}\ntensorfold:request_decode_seconds_count {d}\n" ++
+                "tensorfold:request_time_per_output_token_seconds_sum {d:.6}\ntensorfold:request_time_per_output_token_seconds_count {d}\n" ++
+                "tensorfold:time_to_first_token_seconds_sum {d:.6}\ntensorfold:time_to_first_token_seconds_count {d}\n" ++
+                "tensorfold:request_latency_seconds_sum {d:.6}\ntensorfold:request_latency_seconds_count {d}\n" ++
+                "tensorfold:decode_rounds_total {d}\n" ++
+                "tensorfold:scheduler_tokens_total{{mode=\"prefill_compute\"}} {d}\ntensorfold:scheduler_tokens_total{{mode=\"prefill_cache\"}} {d}\ntensorfold:scheduler_tokens_total{{mode=\"decode\"}} {d}\n" ++
+                "tensorfold:prefill_busy_seconds_total {d:.6}\ntensorfold:decode_tokens_per_second {d:.1}\ntensorfold:prefill_tokens_per_second {d:.1}\n" ++
+                "tensorfold:mtp_drafted_total {d}\ntensorfold:mtp_accepted_total {d}\n" ++
+                "tensorfold:num_requests_running {d}\ntensorfold:num_requests_waiting {d}\ntensorfold:kv_cache_usage_ratio {d:.6}\n",
+            .{
+                shared.eng.num_slots,          st.running,                 st.waiting,               st.requests_started,
+                st.generation_tokens_running,  f.generation_tokens,        f.prompt_tokens,          f.cached_tokens,
+                sec(f.prefill_ns),             f.requests,                 sec(f.decode_ns),         f.requests,
+                f.tpot_seconds,                f.requests,                 sec(f.ttft_ns),           f.requests,
+                sec(f.latency_ns),             f.requests,                 st.decode_rounds_total,   pf_comp,
+                st.prefill_cache_tokens_total, st.completion_tokens_total, st.prefill_seconds_total, st.live_decode_tps,
+                st.live_prefill_tps,           st.drafted_total,           st.accepted_total,        st.running,
+                st.waiting,                    kv_ratio,
+            },
         );
         defer a.free(body_txt);
         return sendText(a, fd, "200 OK", body_txt);

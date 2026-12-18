@@ -20,10 +20,13 @@ pub const ReqState = struct {
     failed: bool = false,
     cancelled: bool = false,
     finish_reason: []const u8 = "length",
+    submit_ns: i64 = 0,
     prefill_ns: i64 = 0,
     decode_start_ns: i64 = 0,
     decode_end_ns: i64 = 0,
     slot: usize = 0,
+    /// Prompt tokens restored from a kept prefix instead of computed.
+    prefix_matched: usize = 0,
     pos: u32 = 0,
     next_tok: u32 = 0,
     generated: u32 = 0,
@@ -75,6 +78,7 @@ pub const Scheduler = struct {
     active: []?*ReqState,
     stop_flag: bool = false,
     prompt_tokens_total: u64 = 0,
+    prefill_cache_tokens_total: u64 = 0,
     prefill_ns_total: u64 = 0,
     completion_tokens_total: u64 = 0,
     decode_ns_total: u64 = 0,
@@ -82,8 +86,37 @@ pub const Scheduler = struct {
     accepted_total: u64 = 0,
     requests_started: u64 = 0,
     prefilling_count: usize = 0,
-    last_decode_tps: f64 = 0.0,
-    last_prefill_tps: f64 = 0.0,
+    /// Decode rounds of the last 2 s (tokens landed, and when): the live decode rate is their sum over the window.
+    marks: [512]Mark = @splat(.{}),
+    mark_head: usize = 0,
+    /// Computed (not cache-restored) prompt tokens per second of the last finished prefill, shown for one window.
+    prefill_rate: f64 = 0.0,
+    prefill_at: i96 = 0,
+
+    /// Totals over finished requests only, the shape upstream TensorFold's /metrics publishes and dashboards difference.
+    fin: Finished = .{},
+    decode_rounds_total: u64 = 0,
+
+    pub const Finished = struct {
+        requests: u64 = 0,
+        prompt_tokens: u64 = 0,
+        cached_tokens: u64 = 0,
+        generation_tokens: u64 = 0,
+        prefill_ns: u64 = 0,
+        decode_ns: u64 = 0,
+        ttft_ns: u64 = 0,
+        latency_ns: u64 = 0,
+        /// Sum over requests of their mean seconds per output token.
+        tpot_seconds: f64 = 0,
+    };
+
+    const Mark = struct { at: i96 = 0, tokens: u64 = 0 };
+    const window_ns: i96 = 2 * std.time.ns_per_s;
+
+    fn markDecode(self: *Scheduler, at: i96, tokens: u64) void {
+        self.marks[self.mark_head] = .{ .at = at, .tokens = tokens };
+        self.mark_head = (self.mark_head + 1) % self.marks.len;
+    }
 
     pub const Stats = struct {
         running: usize,
@@ -93,6 +126,7 @@ pub const Scheduler = struct {
         requests_started: u64,
         used_kv_tokens: u64,
         prompt_tokens_total: u64,
+        prefill_cache_tokens_total: u64,
         prefill_seconds_total: f64,
         completion_tokens_total: u64,
         decode_seconds_total: f64,
@@ -100,6 +134,9 @@ pub const Scheduler = struct {
         accepted_total: u64,
         live_decode_tps: f64,
         live_prefill_tps: f64,
+        generation_tokens_running: u64,
+        decode_rounds_total: u64,
+        fin: Finished,
     };
 
     pub fn snapshotStats(self: *Scheduler) Stats {
@@ -107,12 +144,19 @@ pub const Scheduler = struct {
         defer self.mu.unlock(self.io);
         var running: usize = 0;
         var used_kv: u64 = 0;
+        var gen_running: u64 = 0;
         for (self.active) |mreq| if (mreq) |r| {
             running += 1;
             used_kv += r.pos;
+            gen_running += r.generated;
         };
         const pref = self.prefilling_count;
         const dec = if (running > pref) running - pref else 0;
+        const now: i96 = std.Io.Clock.awake.now(self.io).nanoseconds;
+        var window_toks: u64 = 0;
+        for (self.marks) |m| {
+            if (m.tokens > 0 and m.at >= now - window_ns) window_toks += m.tokens;
+        }
         return .{
             .running = running,
             .prefilling = pref,
@@ -121,13 +165,17 @@ pub const Scheduler = struct {
             .requests_started = self.requests_started,
             .used_kv_tokens = used_kv,
             .prompt_tokens_total = self.prompt_tokens_total,
+            .prefill_cache_tokens_total = self.prefill_cache_tokens_total,
             .prefill_seconds_total = @as(f64, @floatFromInt(self.prefill_ns_total)) / 1e9,
             .completion_tokens_total = self.completion_tokens_total,
             .decode_seconds_total = @as(f64, @floatFromInt(self.decode_ns_total)) / 1e9,
             .drafted_total = self.drafted_total,
             .accepted_total = self.accepted_total,
-            .live_decode_tps = if (dec > 0) self.last_decode_tps else 0.0,
-            .live_prefill_tps = if (pref > 0) self.last_prefill_tps else 0.0,
+            .live_decode_tps = @as(f64, @floatFromInt(window_toks)) / 2.0,
+            .generation_tokens_running = gen_running,
+            .decode_rounds_total = self.decode_rounds_total,
+            .fin = self.fin,
+            .live_prefill_tps = if (self.prefill_at != 0 and now - self.prefill_at <= window_ns) self.prefill_rate else 0.0,
         };
     }
 
@@ -145,6 +193,7 @@ pub const Scheduler = struct {
     pub fn submit(self: *Scheduler, req: *ReqState) !void {
         self.mu.lockUncancelable(self.io);
         defer self.mu.unlock(self.io);
+        req.submit_ns = @intCast(std.Io.Clock.awake.now(self.io).nanoseconds);
         try self.pending.append(self.a, req);
         self.cond.signal(self.io);
     }
@@ -185,9 +234,13 @@ pub const Scheduler = struct {
                     defer self.mu.unlock(self.io);
                     self.prefilling_count -= 1;
                     self.prompt_tokens_total += req.prompt_ids.len;
+                    self.prefill_cache_tokens_total += req.prefix_matched;
                     self.prefill_ns_total += @intCast(@max(req.prefill_ns, 1));
                     self.completion_tokens_total += 1;
-                    self.last_prefill_tps = @as(f64, @floatFromInt(req.prompt_ids.len)) / (@as(f64, @floatFromInt(@max(req.prefill_ns, 1))) / 1e9);
+                    const computed = req.prompt_ids.len - @min(req.prefix_matched, req.prompt_ids.len);
+                    self.prefill_rate = @as(f64, @floatFromInt(computed)) / (@as(f64, @floatFromInt(@max(req.prefill_ns, 1))) / 1e9);
+                    self.prefill_at = t1.nanoseconds;
+                    self.markDecode(t1.nanoseconds, 1);
                 }
 
                 if (first_tok == chat_mod.Special.eos or req.max_tokens == 0) {
@@ -295,7 +348,8 @@ pub const Scheduler = struct {
                     self.decode_ns_total += round_ns;
                     self.drafted_total += @as(u64, B) * engine_mod.MTP_DEPTH;
                     self.accepted_total += round_acc;
-                    self.last_decode_tps = @as(f64, @floatFromInt(round_toks)) / (@as(f64, @floatFromInt(round_ns)) / 1e9);
+                    self.markDecode(td_e.nanoseconds, round_toks);
+                    self.decode_rounds_total += 1;
                 }
                 for (0..B) |i| {
                     const r = reqs[i];
@@ -353,7 +407,8 @@ pub const Scheduler = struct {
                 defer self.mu.unlock(self.io);
                 self.completion_tokens_total += B;
                 self.decode_ns_total += p_ns;
-                self.last_decode_tps = @as(f64, @floatFromInt(B)) / (@as(f64, @floatFromInt(p_ns)) / 1e9);
+                self.markDecode(tp_e.nanoseconds, B);
+                self.decode_rounds_total += 1;
             }
             const now_ns: i64 = @intCast(tp_e.nanoseconds);
             for (0..B) |i| {
@@ -401,6 +456,24 @@ pub const Scheduler = struct {
     fn releaseSlot(self: *Scheduler, slot: usize) void {
         self.mu.lockUncancelable(self.io);
         defer self.mu.unlock(self.io);
+        if (self.active[slot]) |r| self.accountFinished(r);
         self.active[slot] = null;
+    }
+
+    /// A request left its slot: fold it into the finished-request totals. Caller holds `mu`.
+    fn accountFinished(self: *Scheduler, r: *const ReqState) void {
+        if (r.decode_start_ns == 0) return; // failed before its prompt pass ended: nothing measured
+        const end = @max(r.decode_end_ns, r.decode_start_ns);
+        const decode_ns: u64 = @intCast(end - r.decode_start_ns);
+        const f = &self.fin;
+        f.requests += 1;
+        f.prompt_tokens += r.prompt_ids.len;
+        f.cached_tokens += @min(r.prefix_matched, r.prompt_ids.len);
+        f.generation_tokens += r.generated;
+        f.prefill_ns += @intCast(@max(r.prefill_ns, 0));
+        f.decode_ns += decode_ns;
+        f.ttft_ns += @intCast(@max(r.decode_start_ns - r.submit_ns, 0));
+        f.latency_ns += @intCast(@max(end - r.submit_ns, 0));
+        if (r.generated > 1) f.tpot_seconds += (@as(f64, @floatFromInt(decode_ns)) / 1e9) / @as(f64, @floatFromInt(r.generated - 1));
     }
 };
