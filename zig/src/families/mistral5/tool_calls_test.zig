@@ -1,4 +1,3 @@
-//! Run from the repository root:
 //! zig test -lc --dep tekken -Mroot=zig/src/families/mistral5/server.zig -Mtekken=zig/src/core/tokenizer/tekken.zig
 const Tekken = @import("tekken").Tekken;
 const std = @import("std");
@@ -188,8 +187,7 @@ test "none, unsupported choices and single-call limits" {
     try testing.expectEqual(0, single.calls.items.len);
 }
 
-// Exercise the actual HTTP handler and request queue with deterministic
-// token output. No network, checkpoint, shell or GPU required.
+// Replay token output through the HTTP handler and request queue without a GPU.
 const Replay = struct {
     pub fn submit(_: Replay, req: anytype) !void {
         defer req.markDone("stop", false);

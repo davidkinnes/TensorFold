@@ -1,5 +1,4 @@
-//! Mistral Common InstructTokenizerV15 wire format for OpenAI chat requests.
-//! Control tokens are inserted by the formatter, never parsed from user text.
+//! Tekken v15 prompt formatter with control tokens inserted only by the server.
 const std = @import("std");
 const Tekken = @import("tekken").Tekken;
 const Allocator = std.mem.Allocator;
@@ -129,8 +128,7 @@ fn block(a: Allocator, tk: *const Tekken, ids: *Ids, start: u32, end: u32, s: []
     try ids.append(a, end);
 }
 
-/// V15 associates results by position. Restore call order from the API IDs
-/// before dropping them, including when parallel replies arrive out of order.
+/// V15 uses positional results, so restore call order from API IDs before omitting them.
 fn history(a: Allocator, arena: Allocator, tk: *const Tekken, ids: *Ids, calls: []const Value, following: []const Value) !void {
     if (following.len < calls.len) return error.MissingToolResult;
     var results: std.StringHashMapUnmanaged(Value) = .empty;

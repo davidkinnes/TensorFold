@@ -1,5 +1,4 @@
-//! Tekken v15 tool output. Only an actual [TOOL_CALLS] token can open
-//! a call. Never infer a command from untrusted prose or a code sample.
+//! Only a Tekken v15 [TOOL_CALLS] token can open a call, even when prose looks executable.
 const std = @import("std");
 const chat = @import("chat.zig");
 const Special = chat.Special;
@@ -12,8 +11,7 @@ pub const Call = struct {
 };
 
 fn callId(arena: Allocator, request: u64, index: usize) ![]const u8 {
-    // Mistral's API uses nine alphanumeric characters. Reserve the low
-    // 20 bits for calls in this response (more than the context length).
+    // Reserve 20 bits per response within the nine-character Mistral ID.
     const alphabet = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
     var n = (request << 20) +% index;
     const id = try arena.alloc(u8, 9);
@@ -37,8 +35,7 @@ pub const Parser = struct {
         return self.state == .reasoning;
     }
 
-    /// Return true for tokens consumed by the protocol. Reasoning can end
-    /// directly in a call. Ordinary tokens are decoded by the caller.
+    /// Consume protocol markers, including calls that end reasoning directly.
     pub fn control(self: *Parser, tok: u32) !bool {
         if (self.state == .invalid) return true;
         switch (tok) {
@@ -73,8 +70,7 @@ pub const Parser = struct {
             .invalid => {},
             .arguments => try self.arguments.appendSlice(self.arena, piece),
             .name => {
-                // Some generations omit [ARGS]. The opening brace can be
-                // merged with either the function name or the first JSON key.
+                // Without [ARGS], a brace can share a token with the name or first key.
                 if (std.mem.indexOfScalar(u8, piece, '{')) |i| {
                     try self.name.appendSlice(self.arena, piece[0..i]);
                     try self.arguments.appendSlice(self.arena, piece[i..]);
@@ -103,8 +99,7 @@ pub const Parser = struct {
         self.state = .content;
     }
 
-    /// Validate the entire set before exposing executable calls. Never
-    /// dispatch part of a parallel set after a token limit or malformed JSON.
+    /// Reject the entire parallel set on truncation or malformed JSON.
     pub fn finish(self: *Parser, reason: []const u8) ![]const u8 {
         if (!std.mem.eql(u8, reason, "stop")) {
             self.calls.clearRetainingCapacity();
