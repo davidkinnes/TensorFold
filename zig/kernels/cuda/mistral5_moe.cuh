@@ -145,7 +145,7 @@ __global__ void tf_ml5_bf16_gemv_f32out(
   if (lane == 0) y[row] = acc;
 }
 
-// Normalized sigmoid top-k router with score-space load-balancing bias (E=512, topk=10).
+// Parallel warp-per-row normalized sigmoid top-k router (E=512, topk=10, block=32).
 __global__ void tf_ml5_router_topk(
     const float* __restrict__ logits,
     const float* __restrict__ bias,
@@ -153,39 +153,60 @@ __global__ void tf_ml5_router_topk(
     float* __restrict__ top_weights,
     int rows, int E, int topk, float routed_scale) {
   const int row = blockIdx.x;
-  if (row >= rows || threadIdx.x != 0) return;
+  if (row >= rows) return;
+  const int lane = threadIdx.x;
   const float* lr = logits + (int64_t)row * E;
 
-  int32_t ids[16];
-  float raw_s[16];
-  float biased_s[16];
-  for (int k = 0; k < topk; ++k) {
-    ids[k] = -1;
-    raw_s[k] = 0.0f;
-    biased_s[k] = -1e30f;
+  float s_loc[16];
+  float b_loc[16];
+  int cnt = 0;
+  for (int e = lane; e < E; e += 32) {
+    float s = sigmoid_f32(__ldg(lr + e));
+    s_loc[cnt] = s;
+    b_loc[cnt] = s + (bias ? __ldg(bias + e) : 0.0f);
+    cnt++;
   }
-  for (int e = 0; e < E; ++e) {
-    float s = sigmoid_f32(lr[e]);
-    float bs = s + (bias ? bias[e] : 0.0f);
-    if (bs > biased_s[topk - 1]) {
-      int pos = topk - 1;
-      while (pos > 0 && bs > biased_s[pos - 1]) {
-        biased_s[pos] = biased_s[pos - 1];
-        raw_s[pos] = raw_s[pos - 1];
-        ids[pos] = ids[pos - 1];
-        --pos;
-      }
-      biased_s[pos] = bs;
-      raw_s[pos] = s;
-      ids[pos] = e;
-    }
-  }
+
   float denom = 0.0f;
-  for (int k = 0; k < topk; ++k) denom += raw_s[k];
-  float inv = denom > 0.0f ? (routed_scale / denom) : 0.0f;
+  float raw_out[16];
+  int32_t id_out[16];
   for (int k = 0; k < topk; ++k) {
-    top_ids[(int64_t)row * topk + k] = ids[k];
-    top_weights[(int64_t)row * topk + k] = raw_s[k] * inv;
+    float best_b = -1e30f;
+    float best_s = 0.0f;
+    int best_idx = -1;
+    int best_c = -1;
+    for (int c = 0; c < cnt; ++c) {
+      if (b_loc[c] > best_b) {
+        best_b = b_loc[c];
+        best_s = s_loc[c];
+        best_idx = lane + c * 32;
+        best_c = c;
+      }
+    }
+    // Warp-wide argmax on best_b
+    float gb = best_b;
+    float gs = best_s;
+    int gi = best_idx;
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+      float ob = __shfl_xor_sync(0xffffffffu, gb, off);
+      float os = __shfl_xor_sync(0xffffffffu, gs, off);
+      int oi = __shfl_xor_sync(0xffffffffu, gi, off);
+      if (ob > gb || (ob == gb && oi < gi)) { gb = ob; gs = os; gi = oi; }
+    }
+    if (lane == 0) {
+      id_out[k] = gi;
+      raw_out[k] = gs;
+      denom += gs;
+    }
+    if (best_idx == gi && best_c >= 0) b_loc[best_c] = -1e30f;
+  }
+  if (lane == 0) {
+    const float inv = denom > 0.0f ? (routed_scale / denom) : 0.0f;
+    for (int k = 0; k < topk; ++k) {
+      top_ids[(int64_t)row * topk + k] = id_out[k];
+      top_weights[(int64_t)row * topk + k] = raw_out[k] * inv;
+    }
   }
 }
 

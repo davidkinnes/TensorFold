@@ -3,7 +3,7 @@
 
 extern "C" {
 
-// Zero-spill FP8 E4M3 GEMM (BT<=16 rows per warp, reading W_fp8 once per 16 rows, decoding 4 bytes at a time).
+// Zero-spill FP8 E4M3 GEMM (BT<=8 rows per warp, pre-decoding 16 FP8 weights once into 8 half2 regs).
 __global__ void tf_ml5_fp8_gemm_n2(
     const uint8_t* __restrict__ W,
     const float* __restrict__ row_scales,
@@ -13,17 +13,20 @@ __global__ void tf_ml5_fp8_gemm_n2(
   const int warp_id = threadIdx.x >> 5;
   const int lane = threadIdx.x & 31;
   const int row = blockIdx.x * 4 + warp_id;
-  const int b0 = blockIdx.y * 16;
+  const int b0 = blockIdx.y * 8;
   if (row >= N || b0 >= B) return;
-  const int nb = (B - b0 < 16) ? (B - b0) : 16;
+  const int nb = (B - b0 < 8) ? (B - b0) : 8;
 
   const uint4* w_row = reinterpret_cast<const uint4*>(W + (int64_t)row * K);
   const int k16 = K >> 4;
-  float acc[16] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+  float acc[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
 
   for (int i = lane; i < k16; i += 32) {
     const uint4 wv = __ldg(w_row + i);
-    const uint8_t* wb = reinterpret_cast<const uint8_t*>(&wv);
+    const __nv_fp8x2_storage_t* wp2 = reinterpret_cast<const __nv_fp8x2_storage_t*>(&wv);
+    __half2 wh[8];
+#pragma unroll
+    for (int j = 0; j < 8; ++j) wh[j] = __half2(__nv_cvt_fp8x2_to_halfraw2(wp2[j], __NV_E4M3));
     for (int bi = 0; bi < nb; ++bi) {
       const uint4* x_vec = reinterpret_cast<const uint4*>(X + (int64_t)(b0 + bi) * K);
       const uint4 xv0 = __ldg(x_vec + (i << 1));
@@ -33,19 +36,17 @@ __global__ void tf_ml5_fp8_gemm_n2(
       float a = acc[bi];
 #pragma unroll
       for (int j = 0; j < 4; ++j) {
-        float2 xf = __bfloat1622float2(xp0[j]);
-        __nv_fp8_e4m3 q0; q0.__x = wb[2 * j];
-        __nv_fp8_e4m3 q1; q1.__x = wb[2 * j + 1];
-        a = fmaf((float)q0, xf.x, a);
-        a = fmaf((float)q1, xf.y, a);
+        const float2 wf = __half22float2(wh[j]);
+        const float2 xf = __bfloat1622float2(xp0[j]);
+        a = fmaf(wf.x, xf.x, a);
+        a = fmaf(wf.y, xf.y, a);
       }
 #pragma unroll
       for (int j = 0; j < 4; ++j) {
-        float2 xf = __bfloat1622float2(xp1[j]);
-        __nv_fp8_e4m3 q0; q0.__x = wb[8 + 2 * j];
-        __nv_fp8_e4m3 q1; q1.__x = wb[8 + 2 * j + 1];
-        a = fmaf((float)q0, xf.x, a);
-        a = fmaf((float)q1, xf.y, a);
+        const float2 wf = __half22float2(wh[4 + j]);
+        const float2 xf = __bfloat1622float2(xp1[j]);
+        a = fmaf(wf.x, xf.x, a);
+        a = fmaf(wf.y, xf.y, a);
       }
       acc[bi] = a;
     }
@@ -57,7 +58,7 @@ __global__ void tf_ml5_fp8_gemm_n2(
   }
 }
 
-// Fused FP8 LM-head + partial argmax (BT<=16 rows per block, 256 parts, zero register spill).
+// Fused FP8 LM-head + partial argmax (BT<=8 rows per block, 256 parts, zero register spill).
 __global__ void tf_ml5_fp8_lm_head_argmax_part(
     const uint8_t* __restrict__ W,
     const float* __restrict__ row_scales,
@@ -66,9 +67,9 @@ __global__ void tf_ml5_fp8_lm_head_argmax_part(
     int32_t* __restrict__ part_ids,
     int B, int V, int K, int num_parts) {
   const int part = blockIdx.x;
-  const int b0 = blockIdx.y * 16;
+  const int b0 = blockIdx.y * 8;
   if (part >= num_parts || b0 >= B) return;
-  const int nb = (B - b0 < 16) ? (B - b0) : 16;
+  const int nb = (B - b0 < 8) ? (B - b0) : 8;
   const int warp_id = threadIdx.x >> 5;
   const int lane = threadIdx.x & 31;
   const int rows_per_part = (V + num_parts - 1) / num_parts;
@@ -76,20 +77,23 @@ __global__ void tf_ml5_fp8_lm_head_argmax_part(
   const int r_hi = (r_lo + rows_per_part < V) ? (r_lo + rows_per_part) : V;
   const int k16 = K >> 4;
 
-  float best_v[16];
-  int32_t best_i[16];
+  float best_v[8];
+  int32_t best_i[8];
 #pragma unroll
-  for (int bi = 0; bi < 16; ++bi) {
+  for (int bi = 0; bi < 8; ++bi) {
     best_v[bi] = -1e30f;
     best_i[bi] = 0;
   }
 
   for (int row = r_lo + warp_id; row < r_hi; row += 4) {
     const uint4* w_r = reinterpret_cast<const uint4*>(W + (int64_t)row * K);
-    float acc[16] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+    float acc[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
     for (int i = lane; i < k16; i += 32) {
       const uint4 wv = __ldg(w_r + i);
-      const uint8_t* wb = reinterpret_cast<const uint8_t*>(&wv);
+      const __nv_fp8x2_storage_t* wp2 = reinterpret_cast<const __nv_fp8x2_storage_t*>(&wv);
+      __half2 wh[8];
+#pragma unroll
+      for (int j = 0; j < 8; ++j) wh[j] = __half2(__nv_cvt_fp8x2_to_halfraw2(wp2[j], __NV_E4M3));
       for (int bi = 0; bi < nb; ++bi) {
         const uint4* x_vec = reinterpret_cast<const uint4*>(X + (int64_t)(b0 + bi) * K);
         const uint4 xv0 = __ldg(x_vec + (i << 1));
@@ -99,19 +103,17 @@ __global__ void tf_ml5_fp8_lm_head_argmax_part(
         float a = acc[bi];
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
-          float2 xf = __bfloat1622float2(xp0[j]);
-          __nv_fp8_e4m3 q0; q0.__x = wb[2 * j];
-          __nv_fp8_e4m3 q1; q1.__x = wb[2 * j + 1];
-          a = fmaf((float)q0, xf.x, a);
-          a = fmaf((float)q1, xf.y, a);
+          const float2 wf = __half22float2(wh[j]);
+          const float2 xf = __bfloat1622float2(xp0[j]);
+          a = fmaf(wf.x, xf.x, a);
+          a = fmaf(wf.y, xf.y, a);
         }
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
-          float2 xf = __bfloat1622float2(xp1[j]);
-          __nv_fp8_e4m3 q0; q0.__x = wb[8 + 2 * j];
-          __nv_fp8_e4m3 q1; q1.__x = wb[8 + 2 * j + 1];
-          a = fmaf((float)q0, xf.x, a);
-          a = fmaf((float)q1, xf.y, a);
+          const float2 wf = __half22float2(wh[4 + j]);
+          const float2 xf = __bfloat1622float2(xp1[j]);
+          a = fmaf(wf.x, xf.x, a);
+          a = fmaf(wf.y, xf.y, a);
         }
         acc[bi] = a;
       }
@@ -126,8 +128,8 @@ __global__ void tf_ml5_fp8_lm_head_argmax_part(
     }
   }
 
-  __shared__ float sw_v[16][4];
-  __shared__ int32_t sw_i[16][4];
+  __shared__ float sw_v[8][4];
+  __shared__ int32_t sw_i[8][4];
   if (lane == 0) {
     for (int bi = 0; bi < nb; ++bi) {
       sw_v[bi][warp_id] = best_v[bi];

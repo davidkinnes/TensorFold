@@ -1,6 +1,7 @@
 //! Continuous batching GPU scheduler for Mistral 5 (batched prefill + M=B decode).
 const std = @import("std");
 const engine_mod = @import("cuda_engine.zig");
+const prefix_mod = @import("cuda_prefix.zig");
 const chat_mod = @import("chat.zig");
 const Allocator = std.mem.Allocator;
 
@@ -13,6 +14,7 @@ pub const ReqState = struct {
     max_tokens: u32,
     temperature: f32,
     top_p: f32,
+    min_p: f32 = 0.0,
     rng: std.Random.DefaultPrng,
     tokens: std.ArrayList(u32) = .empty,
     read_idx: usize = 0,
@@ -25,7 +27,7 @@ pub const ReqState = struct {
     decode_start_ns: i64 = 0,
     decode_end_ns: i64 = 0,
     slot: usize = 0,
-    /// Prompt tokens restored from a kept prefix instead of computed.
+    prefix_kind: prefix_mod.MatchKind = .none,
     prefix_matched: usize = 0,
     pos: u32 = 0,
     next_tok: u32 = 0,
@@ -210,11 +212,14 @@ pub const Scheduler = struct {
                     self.mu.unlock(self.io);
                 }
                 const t0 = std.Io.Clock.awake.now(self.io);
-                const first_tok = self.eng.forwardPrefill(
+                const first_tok = self.eng.forwardPrefillFrom(
                     req.slot,
                     req.prompt_ids,
+                    req.prefix_matched,
+                    req.prefix_kind,
                     req.temperature,
                     req.top_p,
+                    req.min_p,
                     &req.rng,
                 ) catch {
                     self.mu.lockUncancelable(self.io);
@@ -268,6 +273,7 @@ pub const Scheduler = struct {
             var pos_arr: [engine_mod.MAX_DECODE_SLOTS]i32 = undefined;
             var temps: [engine_mod.MAX_DECODE_SLOTS]f32 = undefined;
             var top_ps: [engine_mod.MAX_DECODE_SLOTS]f32 = undefined;
+            var min_ps: [engine_mod.MAX_DECODE_SLOTS]f32 = undefined;
             var rngs: [engine_mod.MAX_DECODE_SLOTS]*std.Random.DefaultPrng = undefined;
             var reqs: [engine_mod.MAX_DECODE_SLOTS]*ReqState = undefined;
             var out_toks: [engine_mod.MAX_DECODE_SLOTS]u32 = undefined;
@@ -291,6 +297,7 @@ pub const Scheduler = struct {
                         pos_arr[B] = @intCast(r.pos);
                         temps[B] = r.temperature;
                         top_ps[B] = r.top_p;
+                        min_ps[B] = r.min_p;
                         rngs[B] = &r.rng;
                         reqs[B] = r;
                         B += 1;
@@ -304,28 +311,21 @@ pub const Scheduler = struct {
             }
             if (B == 0) continue;
 
-            // 3. Adaptive: MTP-3 at B==1 (maximizes 1x tok/s), plain batched M=B at B>=2 (maximizes 2x-8x agg tok/s).
-            var all_greedy = self.eng.mtp.w.loaded and B == 1;
-            if (all_greedy) {
-                for (0..B) |i| {
-                    if (temps[i] > 0.0 or pos_arr[i] < 1 or pos_arr[i] + @as(i32, @intCast(engine_mod.VERIFY_K)) >= @as(i32, @intCast(self.eng.max_seq))) {
-                        all_greedy = false;
-                        break;
-                    }
-                }
-            }
+            // 3. Adaptive: MTP-3 at B==1 (both greedy and lossless sampled), plain M=B at B>=2.
+            const can_mtp_pos = B == 1 and self.eng.mtp.w.loaded and pos_arr[0] >= 1 and
+                pos_arr[0] + @as(i32, @intCast(engine_mod.VERIFY_K)) < @as(i32, @intCast(self.eng.max_seq));
+            const use_greedy_mtp = can_mtp_pos and temps[0] <= 0.0;
+            const use_sampled_mtp = can_mtp_pos and temps[0] > 0.0 and top_ps[0] >= 0.999;
 
-            if (all_greedy) {
+            if (use_greedy_mtp or use_sampled_mtp) {
                 var spec_toks: [engine_mod.MAX_VERIFY_SEQS][engine_mod.VERIFY_K]u32 = undefined;
                 var spec_cnts: [engine_mod.MAX_VERIFY_SEQS]usize = undefined;
                 const td_s = std.Io.Clock.awake.now(self.io);
-                self.eng.forwardMtpBatch(
-                    slots[0..B],
-                    tids[0..B],
-                    pos_arr[0..B],
-                    &spec_toks,
-                    &spec_cnts,
-                ) catch {
+                const mtp_res = if (use_greedy_mtp)
+                    self.eng.forwardMtpBatch(slots[0..B], tids[0..B], pos_arr[0..B], &spec_toks, &spec_cnts)
+                else
+                    self.eng.forwardMtpSampled(slots[0], tids[0], pos_arr[0], temps[0], top_ps[0], min_ps[0], rngs[0], &spec_toks[0], &spec_cnts[0]);
+                mtp_res catch {
                     for (0..B) |i| {
                         reqs[i].markDone("error", true);
                         self.releaseSlot(reqs[i].slot);
@@ -390,6 +390,7 @@ pub const Scheduler = struct {
                 pos_arr[0..B],
                 temps[0..B],
                 top_ps[0..B],
+                min_ps[0..B],
                 rngs[0..B],
                 out_toks[0..B],
             ) catch {
@@ -442,15 +443,22 @@ pub const Scheduler = struct {
         self.mu.lockUncancelable(self.io);
         defer self.mu.unlock(self.io);
         if (self.pending.items.len == 0) return null;
-        for (self.active, 0..) |*slot_ptr, sl| {
-            if (slot_ptr.* == null) {
-                const req = self.pending.orderedRemove(0);
-                req.slot = sl;
-                slot_ptr.* = req;
-                return req;
+        var idle_mask: [engine_mod.MAX_DECODE_SLOTS]bool = @splat(false);
+        var any_idle = false;
+        for (self.active, 0..) |mreq, sl| {
+            if (mreq == null) {
+                idle_mask[sl] = true;
+                any_idle = true;
             }
         }
-        return null;
+        if (!any_idle) return null;
+        const req = self.pending.orderedRemove(0);
+        const match = self.eng.prefix.findBestIdle(idle_mask[0..self.active.len], req.prompt_ids).?;
+        req.slot = match.slot;
+        req.prefix_kind = match.kind;
+        req.prefix_matched = match.matched;
+        self.active[match.slot] = req;
+        return req;
     }
 
     fn releaseSlot(self: *Scheduler, slot: usize) void {

@@ -4,6 +4,8 @@ const config_mod = @import("config.zig");
 const cuda_api = @import("cuda_api.zig");
 const types = @import("cuda_types.zig");
 const mtp_mod = @import("cuda_mtp.zig");
+const cublas_mod = @import("cuda_cublas.zig");
+const prefix_mod = @import("cuda_prefix.zig");
 const Allocator = std.mem.Allocator;
 const Cuda = cuda_api.Cuda;
 const CUdeviceptr = cuda_api.CUdeviceptr;
@@ -40,7 +42,10 @@ pub const Engine = struct {
     mqa_pools: []MqaPool,
     decode_graphs: []?cuda_api.CUgraphExec,
     verify_graphs: [MAX_VERIFY_SEQS]?cuda_api.CUgraphExec = @splat(null),
+    verify_sampled_graph: ?cuda_api.CUgraphExec = null,
     mtp: mtp_mod.MtpRuntime = .{},
+    cublas: ?cublas_mod.CublasLt = null,
+    prefix: prefix_mod.PrefixCache = .{},
     allocs: std.ArrayList(CUdeviceptr) = .empty,
 
     d_token_ids: CUdeviceptr = 0,
@@ -78,9 +83,21 @@ pub const Engine = struct {
     latent_in: CUdeviceptr = 0,
     moe_inter: CUdeviceptr = 0,
     latent_out: CUdeviceptr = 0,
+    latent_out_f32: CUdeviceptr = 0,
     latent_norm: CUdeviceptr = 0,
+    moe_offsets: CUdeviceptr = 0,
+    moe_sorted_tok: CUdeviceptr = 0,
+    moe_sorted_slot: CUdeviceptr = 0,
+    moe_tile_expert: CUdeviceptr = 0,
+    moe_tile_start: CUdeviceptr = 0,
+    moe_tile_cnt: CUdeviceptr = 0,
+    moe_num_tiles: CUdeviceptr = 0,
     logits_buf: CUdeviceptr = 0,
     argmax_buf: CUdeviceptr = 0,
+    d_temps: CUdeviceptr = 0,
+    d_top_ps: CUdeviceptr = 0,
+    d_min_ps: CUdeviceptr = 0,
+    d_seeds: CUdeviceptr = 0,
 
     pub fn trackAlloc(self: *Engine, bytes: usize) !CUdeviceptr {
         const ptr = try self.cuda.alloc(bytes);
@@ -160,12 +177,17 @@ pub const Engine = struct {
         try types.allocRuntimeBuffers(&self);
         self.d_seq_slots = try self.trackAlloc(MAX_PREFILL_CHUNK * 4);
         try mtp_mod.allocRuntime(&self);
+        self.cublas = cublas_mod.CublasLt.tryInit(&self.cuda, MAX_PREFILL_CHUNK, @max(self.cfg.hidden_dim, self.cfg.dim * 4));
+        self.prefix = try prefix_mod.PrefixCache.init(&self);
         try self.resetState();
         try self.captureGraphs();
         return self;
     }
 
     pub fn deinit(self: *Engine) void {
+        self.prefix.deinit(self.a);
+        if (self.cublas) |*clt| clt.deinit(&self.cuda);
+        if (self.verify_sampled_graph) |g| _ = self.cuda.cuGraphExecDestroy(g);
         for (self.decode_graphs) |mg| if (mg) |g| {
             _ = self.cuda.cuGraphExecDestroy(g);
         };
@@ -239,6 +261,15 @@ pub const Engine = struct {
             try cuda_api.check(self.cuda.cuGraphInstantiateWithFlags(&exec, graph, 0));
             self.verify_graphs[ns - 1] = exec;
         }
+        // Sampled B==1 MTP-3 verify graph: 4-token base forward writing full logits_buf[0..3].
+        try cuda_api.check(self.cuda.cuStreamBeginCapture_v2(self.stream, 0));
+        try self.recordBatch(1, @intCast(VERIFY_K), true, true, false);
+        var sg: cuda_api.CUgraph = undefined;
+        try cuda_api.check(self.cuda.cuStreamEndCapture(self.stream, &sg));
+        defer _ = self.cuda.cuGraphDestroy(sg);
+        var sexec: cuda_api.CUgraphExec = undefined;
+        try cuda_api.check(self.cuda.cuGraphInstantiateWithFlags(&sexec, sg, 0));
+        self.verify_sampled_graph = sexec;
     }
 
     fn findLayerByCkpt(self: *Engine, ckpt_idx: usize) ?*LayerWeights {
@@ -278,20 +309,28 @@ pub const Engine = struct {
         }
 
         for (self.layers) |*l| {
-            if (l.spec.ffn == .moe) {
-                try types.wideReadNorm(self, l.moe.shortcut_read_logit, l.moe.shortcut_pre_norm, self.shortcut_buf, B);
+            const has_mixer = (l.spec.mixer != null);
+            const has_ffn = (l.spec.ffn != null);
+            if (l.spec.ffn == .moe and has_mixer) {
+                try types.wideReadDualNorm(self, l.moe.shortcut_read_logit, l.moe.shortcut_pre_norm, self.shortcut_buf, l.attn_conn.read_logit, l.attn_norm, self.norm_buf, B);
+            } else {
+                if (l.spec.ffn == .moe) try types.wideReadNorm(self, l.moe.shortcut_read_logit, l.moe.shortcut_pre_norm, self.shortcut_buf, B);
+                if (has_mixer) try types.wideReadNorm(self, l.attn_conn.read_logit, l.attn_norm, self.norm_buf, B);
             }
             if (l.spec.mixer) |mixer| {
-                try types.wideReadNorm(self, l.attn_conn.read_logit, l.attn_norm, self.norm_buf, B);
                 switch (mixer) {
                     .gdp => try self.recordGdp(l, n_seqs, steps_per_seq, dim, write_snaps),
                     .sparse_mqa => try self.recordSparseMqa(l, B, dim),
                     else => {},
                 }
-                try types.wideWrite(self, self.mixer_out, l.attn_conn, B);
+                if (has_ffn) {
+                    try types.wideWriteReadNorm(self, self.mixer_out, l.attn_conn, l.ffn_conn.read_logit, l.ffn_norm, self.ffn_in, B);
+                } else {
+                    try types.wideWrite(self, self.mixer_out, l.attn_conn, B);
+                }
             }
             if (l.spec.ffn) |ffn| {
-                try types.wideReadNorm(self, l.ffn_conn.read_logit, l.ffn_norm, self.ffn_in, B);
+                if (!has_mixer) try types.wideReadNorm(self, l.ffn_conn.read_logit, l.ffn_norm, self.ffn_in, B);
                 switch (ffn) {
                     .dense_ffn => {
                         const inter: i32 = @intCast(self.cfg.hidden_dim);
@@ -340,12 +379,90 @@ pub const Engine = struct {
         const nb: i32 = nh * @as(i32, @intCast(self.cfg.gdp.num_householder));
 
         try types.gemmFp8(self, g.wq, self.norm_buf, self.gdp_q, B, q_dim, dim);
-        try types.gemmFp8(self, g.wk, self.norm_buf, self.gdp_k, B, k_dim, dim);
-        try types.gemmFp8(self, g.wv, self.norm_buf, self.gdp_v, B, v_dim, dim);
-        try types.gemmFp8(self, g.wo_gate, self.norm_buf, self.gdp_gate, B, o_dim, dim);
+        try types.gemmFp8Reuse(self, g.wk, self.norm_buf, self.gdp_k, B, k_dim, dim);
+        try types.gemmFp8Reuse(self, g.wv, self.norm_buf, self.gdp_v, B, v_dim, dim);
+        try types.gemmFp8Reuse(self, g.wo_gate, self.norm_buf, self.gdp_gate, B, o_dim, dim);
         try types.gemmBf16(self, g.w_decay, self.norm_buf, self.gdp_decay_logit, B, nh, dim);
         try types.gemmBf16(self, g.w_beta, self.norm_buf, self.gdp_beta_logit, B, nb, dim);
-        {
+        if (n_seqs == 1 and steps_per_seq >= 32 and !write_snaps) {
+            const gy_m: u32 = @intCast(@divTrunc(B + 7, 8));
+            {
+                var px = self.gdp_q;
+                var pst = gp.q_conv_pool;
+                var pw = g.q_conv1d;
+                var po = self.gdp_q_c;
+                var psl = self.d_seq_slots;
+                var pB = B;
+                var pc = q_dim;
+                var a1 = [_]?*anyopaque{ &px, &pst, &pw, &po, &psl, &pB, &pc };
+                try self.cuda.launchOn(self.stream, self.k.gdp_conv1d_silu_prefill, .{ @intCast(@divTrunc(q_dim + 255, 256)), gy_m, 1 }, .{ 256, 1, 1 }, 0, &a1);
+                var a2 = [_]?*anyopaque{ &px, &pst, &psl, &pB, &pc };
+                try self.cuda.launchOn(self.stream, self.k.gdp_conv1d_save_state, .{ @intCast(@divTrunc(q_dim + 255, 256)), 1, 1 }, .{ 256, 1, 1 }, 0, &a2);
+            }
+            {
+                var px = self.gdp_k;
+                var pst = gp.k_conv_pool;
+                var pw = g.k_conv1d;
+                var po = self.gdp_k_c;
+                var psl = self.d_seq_slots;
+                var pB = B;
+                var pc = k_dim;
+                var a1 = [_]?*anyopaque{ &px, &pst, &pw, &po, &psl, &pB, &pc };
+                try self.cuda.launchOn(self.stream, self.k.gdp_conv1d_silu_prefill, .{ @intCast(@divTrunc(k_dim + 255, 256)), gy_m, 1 }, .{ 256, 1, 1 }, 0, &a1);
+                var a2 = [_]?*anyopaque{ &px, &pst, &psl, &pB, &pc };
+                try self.cuda.launchOn(self.stream, self.k.gdp_conv1d_save_state, .{ @intCast(@divTrunc(k_dim + 255, 256)), 1, 1 }, .{ 256, 1, 1 }, 0, &a2);
+            }
+            {
+                var px = self.gdp_v;
+                var pst = gp.v_conv_pool;
+                var pw = g.v_conv1d;
+                var po = self.gdp_v_c;
+                var psl = self.d_seq_slots;
+                var pB = B;
+                var pc = v_dim;
+                var a1 = [_]?*anyopaque{ &px, &pst, &pw, &po, &psl, &pB, &pc };
+                try self.cuda.launchOn(self.stream, self.k.gdp_conv1d_silu_prefill, .{ @intCast(@divTrunc(v_dim + 255, 256)), gy_m, 1 }, .{ 256, 1, 1 }, 0, &a1);
+                var a2 = [_]?*anyopaque{ &px, &pst, &psl, &pB, &pc };
+                try self.cuda.launchOn(self.stream, self.k.gdp_conv1d_save_state, .{ @intCast(@divTrunc(v_dim + 255, 256)), 1, 1 }, .{ 256, 1, 1 }, 0, &a2);
+            }
+            {
+                var pdl = self.gdp_decay_logit;
+                var pal = g.a_log;
+                var pdtb = g.dt_bias;
+                var pgo = self.gdp_g;
+                var pB = B;
+                var pnh = nh;
+                var args = [_]?*anyopaque{ &pdl, &pal, &pdtb, &pgo, &pB, &pnh };
+                const tot: u32 = @intCast(@as(usize, @intCast(B)) * @as(usize, @intCast(nh)));
+                try self.cuda.launchOn(self.stream, self.k.gdp_log_decay_batch, .{ (tot + 255) / 256, 1, 1 }, .{ 256, 1, 1 }, 0, &args);
+            }
+            {
+                var ps = gp.s_pool;
+                var pq = self.gdp_q_c;
+                var pk = self.gdp_k_c;
+                var pv = self.gdp_v_c;
+                var pg = self.gdp_g;
+                var pbet = self.gdp_beta_logit;
+                var po = self.gdp_out;
+                var psl = self.d_seq_slots;
+                var pm = B;
+                var pnh = nh;
+                var args = [_]?*anyopaque{ &ps, &pq, &pk, &pv, &pg, &pbet, &po, &psl, &pm, &pnh };
+                try self.cuda.launchOn(self.stream, self.k.gdp_prefill_recur, .{ self.cfg.gdp.n_qk_heads * 2, 1, 1 }, .{ 256, 1, 1 }, 0, &args);
+            }
+            {
+                var px = self.gdp_out;
+                var pg = self.gdp_gate;
+                var pw = g.o_norm;
+                var po = self.gdp_norm_out;
+                var pB = B;
+                var png = nh;
+                var pgs: i32 = @intCast(self.cfg.gdp.v_head_dim);
+                var peps: f32 = self.cfg.norm_eps;
+                var args = [_]?*anyopaque{ &px, &pg, &pw, &po, &pB, &png, &pgs, &peps };
+                try self.cuda.launchOn(self.stream, self.k.gdp_gated_rms_norm_batch, .{ @intCast(nh), @intCast(B), 1 }, .{ 64, 1, 1 }, (64 + 64) * 4, &args);
+            }
+        } else {
             var ps = gp.s_pool;
             var pqc = gp.q_conv_pool;
             var pkc = gp.k_conv_pool;
@@ -384,8 +501,8 @@ pub const Engine = struct {
         const q_total: i32 = @intCast(self.cfg.n_heads * self.cfg.head_dim);
         const hd: i32 = @intCast(self.cfg.head_dim);
         try types.gemmFp8(self, m.wq, self.norm_buf, self.mqa_q, B, q_total, dim);
-        try types.gemmFp8(self, m.wk, self.norm_buf, self.mqa_k, B, hd, dim);
-        try types.gemmFp8(self, m.wv, self.norm_buf, self.mqa_v, B, hd, dim);
+        try types.gemmFp8Reuse(self, m.wk, self.norm_buf, self.mqa_k, B, hd, dim);
+        try types.gemmFp8Reuse(self, m.wv, self.norm_buf, self.mqa_v, B, hd, dim);
         {
             var pk = self.mqa_k;
             var pv = self.mqa_v;
@@ -416,8 +533,13 @@ pub const Engine = struct {
             var phd = hd;
             var ptk: i32 = @intCast(self.cfg.dsa.topk);
             var pscale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(self.cfg.head_dim)));
-            var args = [_]?*anyopaque{ &pq, &pkc, &pks, &pvc, &pvs, &po, &psl, &ppos, &pB, &pms, &pnh, &phd, &ptk, &pscale };
-            try self.cuda.launchOn(self.stream, self.k.sparse_mqa_fp8_batch, .{ self.cfg.n_heads, @intCast(B), 1 }, .{ self.cfg.head_dim, 1, 1 }, self.cfg.head_dim * 4, &args);
+            if (B >= 32 and self.cfg.n_heads == 16 and self.cfg.head_dim == 256) {
+                var args = [_]?*anyopaque{ &pq, &pkc, &pks, &pvc, &pvs, &po, &psl, &ppos, &pB, &pms, &pnh, &ptk, &pscale };
+                try self.cuda.launchOn(self.stream, self.k.sparse_mqa_fp8_tc, .{ @intCast(@divTrunc(B + 1, 2)), 1, 1 }, .{ 128, 1, 1 }, 0, &args);
+            } else {
+                var args = [_]?*anyopaque{ &pq, &pkc, &pks, &pvc, &pvs, &po, &psl, &ppos, &pB, &pms, &pnh, &phd, &ptk, &pscale };
+                try self.cuda.launchOn(self.stream, self.k.sparse_mqa_fp8_tiled, .{ (self.cfg.n_heads + 7) / 8, @intCast(B), 1 }, .{ 256, 1, 1 }, 0, &args);
+            }
         }
         try types.gemmFp8(self, m.wo, self.mqa_out, self.mixer_out, B, dim, q_total);
     }
@@ -434,14 +556,37 @@ pub const Engine = struct {
         top_p: f32,
         rng: ?*std.Random.DefaultPrng,
     ) !u32 {
-        try self.resetSlot(slot);
-        var off: usize = 0;
+        return self.forwardPrefillFrom(slot, tokens, 0, .none, temperature, top_p, 0.0, rng);
+    }
+
+    pub fn forwardPrefillFrom(
+        self: *Engine,
+        slot: usize,
+        tokens: []const u32,
+        start_pos: usize,
+        match_kind: prefix_mod.MatchKind,
+        temperature: f32,
+        top_p: f32,
+        min_p: f32,
+        rng: ?*std.Random.DefaultPrng,
+    ) !u32 {
+        const dim_bytes: usize = self.cfg.dim * 2;
+        if (match_kind == .none or start_pos == 0) {
+            try self.resetSlot(slot);
+            self.prefix.invalidateSlot(slot);
+        } else if (match_kind == .snap) {
+            const sh = try self.prefix.restorePromptSnap(self, slot);
+            try self.cuda.dtodAsync(self.mtp.prev_chunk_h, sh, dim_bytes, self.stream);
+        } else if (match_kind == .live) {
+            try self.cuda.dtodAsync(self.mtp.prev_chunk_h, self.mtp.slot_base_h + slot * dim_bytes, dim_bytes, self.stream);
+        }
+
+        var off: usize = if (match_kind == .none) 0 else start_pos;
         var last_tok: u32 = 0;
         var h_tids: [MAX_PREFILL_CHUNK]i32 = undefined;
         var h_slots: [MAX_PREFILL_CHUNK]i32 = undefined;
         var h_pos: [MAX_PREFILL_CHUNK]i32 = undefined;
         const seq_slot = [_]i32{@intCast(slot)};
-        const dim_bytes: usize = self.cfg.dim * 2;
         try self.cuda.htodAsync(self.d_seq_slots, std.mem.sliceAsBytes(&seq_slot), self.stream);
 
         while (off < tokens.len) {
@@ -457,33 +602,54 @@ pub const Engine = struct {
             try self.cuda.htodAsync(self.d_positions, std.mem.sliceAsBytes(h_pos[0..n]), self.stream);
             try self.recordBatch(1, @intCast(n), false, false, false);
 
-            // Warm MTP KV cache on [off .. off + n - 1] paired with next token [off+1 .. off+n].
-            if (self.mtp.w.loaded and n >= 2) {
-                const m_cnt = n - 1;
-                try self.cuda.htodAsync(self.mtp.d_mtp_tids, std.mem.sliceAsBytes(h_tids[1..n]), self.stream);
-                try self.cuda.htodAsync(self.mtp.d_mtp_slots, std.mem.sliceAsBytes(h_slots[0..m_cnt]), self.stream);
-                try self.cuda.htodAsync(self.mtp.d_mtp_pos, std.mem.sliceAsBytes(h_pos[0..m_cnt]), self.stream);
-                try self.cuda.dtodAsync(self.mtp.h_cur, self.norm_buf, m_cnt * dim_bytes, self.stream);
-                try mtp_mod.recordMtpLayer(self, self.mtp.h_cur, self.mtp.h_next, @intCast(m_cnt), false);
+            // Warm MTP KV cache only for the last topk (2048) prompt positions (earlier positions are never attended).
+            if (self.mtp.w.loaded) {
+                const mtp_win_start: usize = if (tokens.len > self.cfg.dsa.topk) tokens.len - self.cfg.dsa.topk else 0;
+                if (off + n > mtp_win_start) {
+                    const local_start: usize = if (off < mtp_win_start) (mtp_win_start - off) else 0;
+                    if (local_start == 0 and off > 0) {
+                        const b_tid = [_]i32{h_tids[0]};
+                        const b_sl = [_]i32{@intCast(slot)};
+                        const b_pos = [_]i32{@intCast(off - 1)};
+                        try self.cuda.htodAsync(self.mtp.d_mtp_tids, std.mem.sliceAsBytes(&b_tid), self.stream);
+                        try self.cuda.htodAsync(self.mtp.d_mtp_slots, std.mem.sliceAsBytes(&b_sl), self.stream);
+                        try self.cuda.htodAsync(self.mtp.d_mtp_pos, std.mem.sliceAsBytes(&b_pos), self.stream);
+                        try self.cuda.dtodAsync(self.mtp.h_cur, self.mtp.prev_chunk_h, dim_bytes, self.stream);
+                        try mtp_mod.recordMtpLayer(self, self.mtp.h_cur, self.mtp.h_next, 1, false);
+                    }
+                    if (n > local_start + 1) {
+                        const m_cnt = n - 1 - local_start;
+                        try self.cuda.htodAsync(self.mtp.d_mtp_tids, std.mem.sliceAsBytes(h_tids[local_start + 1 .. n]), self.stream);
+                        try self.cuda.htodAsync(self.mtp.d_mtp_slots, std.mem.sliceAsBytes(h_slots[local_start .. local_start + m_cnt]), self.stream);
+                        try self.cuda.htodAsync(self.mtp.d_mtp_pos, std.mem.sliceAsBytes(h_pos[local_start .. local_start + m_cnt]), self.stream);
+                        try self.cuda.dtodAsync(self.mtp.h_cur, self.norm_buf + local_start * dim_bytes, m_cnt * dim_bytes, self.stream);
+                        try mtp_mod.recordMtpLayer(self, self.mtp.h_cur, self.mtp.h_next, @intCast(m_cnt), false);
+                    }
+                }
+                if (!is_last and off + n >= mtp_win_start) {
+                    try self.cuda.dtodAsync(self.mtp.prev_chunk_h, self.norm_buf + (n - 1) * dim_bytes, dim_bytes, self.stream);
+                }
             }
 
             if (is_last) {
                 const last_h = self.norm_buf + (n - 1) * dim_bytes;
                 try self.cuda.dtodAsync(self.mtp.slot_base_h + slot * dim_bytes, last_h, dim_bytes, self.stream);
+                try self.prefix.savePromptSnap(self, slot, tokens, last_h);
+                try self.prefix.setLivePrompt(self.a, slot, tokens);
                 if (temperature <= 0.0 or rng == null) {
                     try mtp_mod.launchFusedLmHeadArgmax(self, last_h, self.argmax_buf, 1);
-                    var next_id: i32 = 0;
-                    try self.cuda.dtohAsync(std.mem.asBytes(&next_id), self.argmax_buf, self.stream);
-                    try self.cuda.syncStream(self.stream);
-                    last_tok = @intCast(next_id);
                 } else {
                     try types.gemmFp8(self, self.lm_head, last_h, self.logits_buf, 1, @intCast(self.cfg.vocab_size), @intCast(self.cfg.dim));
-                    const raw = try self.a.alloc(u16, self.cfg.vocab_size);
-                    defer self.a.free(raw);
-                    try self.cuda.dtohAsync(std.mem.sliceAsBytes(raw), self.logits_buf, self.stream);
-                    try self.cuda.syncStream(self.stream);
-                    last_tok = types.sampleBf16Logits(raw, temperature, top_p, rng.?);
+                    const t_a = [_]f32{temperature};
+                    const tp_a = [_]f32{top_p};
+                    const mp_a = [_]f32{min_p};
+                    const sd_a = [_]u64{rng.?.random().int(u64)};
+                    try types.launchSampleTopp(self, self.logits_buf, &t_a, &tp_a, &mp_a, &sd_a, self.argmax_buf, 1);
                 }
+                var next_id: i32 = 0;
+                try self.cuda.dtohAsync(std.mem.asBytes(&next_id), self.argmax_buf, self.stream);
+                try self.cuda.syncStream(self.stream);
+                last_tok = @intCast(next_id);
             }
             off += n;
         }
@@ -498,7 +664,34 @@ pub const Engine = struct {
         out_tokens: *[MAX_VERIFY_SEQS][VERIFY_K]u32,
         out_counts: *[MAX_VERIFY_SEQS]usize,
     ) !void {
-        return mtp_mod.forwardMtpBatch(self, slots, cur_tokens, positions, out_tokens, out_counts);
+        try mtp_mod.forwardMtpBatch(self, slots, cur_tokens, positions, out_tokens, out_counts);
+        for (0..slots.len) |i| {
+            const sl: usize = @intCast(slots[i]);
+            self.prefix.appendLiveToken(self.a, sl, @intCast(cur_tokens[i]));
+            for (0..out_counts[i] - 1) |k| {
+                self.prefix.appendLiveToken(self.a, sl, out_tokens[i][k]);
+            }
+        }
+    }
+
+    pub fn forwardMtpSampled(
+        self: *Engine,
+        slot: i32,
+        cur_token: i32,
+        pos: i32,
+        temp: f32,
+        top_p: f32,
+        min_p: f32,
+        rng: *std.Random.DefaultPrng,
+        out_tokens: *[VERIFY_K]u32,
+        out_count: *usize,
+    ) !void {
+        try mtp_mod.forwardMtpSampled(self, slot, cur_token, pos, temp, top_p, min_p, rng, out_tokens, out_count);
+        const sl: usize = @intCast(slot);
+        self.prefix.appendLiveToken(self.a, sl, @intCast(cur_token));
+        for (0..out_count.* - 1) |k| {
+            self.prefix.appendLiveToken(self.a, sl, out_tokens[k]);
+        }
     }
 
     pub fn forwardDecodeBatch(
@@ -508,6 +701,7 @@ pub const Engine = struct {
         positions: []const i32,
         temps: []const f32,
         top_ps: []const f32,
+        min_ps: []const f32,
         rngs: []*std.Random.DefaultPrng,
         out_tokens: []u32,
     ) !void {
@@ -519,11 +713,11 @@ pub const Engine = struct {
         try self.cuda.htodAsync(self.d_positions, std.mem.sliceAsBytes(positions), self.stream);
         try cuda_api.check(self.cuda.cuGraphLaunch(self.decode_graphs[B - 1].?, self.stream));
 
-        // Keep per-slot base hidden state fresh for seamless B>=2 -> B==1 MTP-3 transitions.
         const dim_bytes: usize = self.cfg.dim * 2;
         for (0..B) |i| {
             const sl: usize = @intCast(slots[i]);
             try self.cuda.dtodAsync(self.mtp.slot_base_h + sl * dim_bytes, self.norm_buf + i * dim_bytes, dim_bytes, self.stream);
+            self.prefix.appendLiveToken(self.a, sl, @intCast(token_ids[i]));
         }
 
         var any_sampled = false;
@@ -531,23 +725,15 @@ pub const Engine = struct {
             any_sampled = true;
             break;
         };
-        if (!any_sampled) {
-            var h_out: [MAX_DECODE_SLOTS]i32 = undefined;
-            try self.cuda.dtohAsync(std.mem.sliceAsBytes(h_out[0..B]), self.argmax_buf, self.stream);
-            try self.cuda.syncStream(self.stream);
-            for (0..B) |i| out_tokens[i] = @intCast(h_out[i]);
-            return;
+        if (any_sampled) {
+            var seeds: [MAX_DECODE_SLOTS]u64 = undefined;
+            for (0..B) |i| seeds[i] = rngs[i].random().int(u64);
+            try types.launchSampleTopp(self, self.logits_buf, temps, top_ps, min_ps, seeds[0..B], self.argmax_buf, @intCast(B));
         }
-        const vocab: usize = self.cfg.vocab_size;
-        const raw = try self.a.alloc(u16, B * vocab);
-        defer self.a.free(raw);
-        var h_arg: [MAX_DECODE_SLOTS]i32 = undefined;
-        try self.cuda.dtohAsync(std.mem.sliceAsBytes(raw), self.logits_buf, self.stream);
-        try self.cuda.dtohAsync(std.mem.sliceAsBytes(h_arg[0..B]), self.argmax_buf, self.stream);
+        var h_out: [MAX_DECODE_SLOTS]i32 = undefined;
+        try self.cuda.dtohAsync(std.mem.sliceAsBytes(h_out[0..B]), self.argmax_buf, self.stream);
         try self.cuda.syncStream(self.stream);
-        for (0..B) |i| {
-            out_tokens[i] = if (temps[i] <= 0.0) @intCast(h_arg[i]) else types.sampleBf16Logits(raw[i * vocab .. (i + 1) * vocab], temps[i], top_ps[i], rngs[i]);
-        }
+        for (0..B) |i| out_tokens[i] = @intCast(h_out[i]);
     }
 
     pub fn forwardToken(self: *Engine, token_id: u32, pos: u32, compute_logits: bool) !u32 {
@@ -556,6 +742,7 @@ pub const Engine = struct {
         const p = [_]i32{@intCast(pos)};
         const t = [_]f32{0.0};
         const tp = [_]f32{1.0};
+        const mp = [_]f32{0.0};
         var dummy_rng = std.Random.DefaultPrng.init(1);
         var rngs = [_]*std.Random.DefaultPrng{&dummy_rng};
         var out = [_]u32{0};
@@ -567,7 +754,7 @@ pub const Engine = struct {
             try self.recordBatch(1, 1, false, false, false);
             return 0;
         }
-        try self.forwardDecodeBatch(&sl, &tid, &p, &t, &tp, &rngs, &out);
+        try self.forwardDecodeBatch(&sl, &tid, &p, &t, &tp, &mp, &rngs, &out);
         return out[0];
     }
 };

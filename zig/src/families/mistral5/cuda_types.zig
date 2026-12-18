@@ -6,7 +6,7 @@ const Cuda = cuda_api.Cuda;
 const CUdeviceptr = cuda_api.CUdeviceptr;
 const CUfunction = cuda_api.CUfunction;
 
-pub const MAX_PREFILL_CHUNK: usize = 64;
+pub const MAX_PREFILL_CHUNK: usize = 4096;
 pub const MAX_DECODE_SLOTS: usize = 8;
 
 pub const Fp8Linear = struct {
@@ -18,27 +18,43 @@ pub const Kernels = struct {
     mod: cuda_api.CUmodule,
     embed_init_batch: CUfunction,
     wide_read_rms_norm: CUfunction,
+    wide_read_dual_rms_norm: CUfunction,
+    wide_write_read_rms_norm: CUfunction,
     wide_write: CUfunction,
     rms_norm: CUfunction,
     clamped_relu2: CUfunction,
     quantize_bf16_to_fp8: CUfunction,
+    quant_x_fp8_row: CUfunction,
+    epilogue_scale_bf16_inplace: CUfunction,
+    f32_to_bf16: CUfunction,
     fp8_gemm_n2: CUfunction,
     fp8_lm_head_argmax_part: CUfunction,
     argmax_reduce: CUfunction,
     bf16_gemm_batch: CUfunction,
     bf16_gemm_batch_f32out: CUfunction,
     router_topk: CUfunction,
-    mxfp4_moe_w1_relu2_batch: CUfunction,
-    mxfp4_moe_w2_accum_batch: CUfunction,
+    mxfp4_moe_w1_vec: CUfunction,
+    mxfp4_moe_w2_vec: CUfunction,
+    moe_build_tiles: CUfunction,
+    mxfp4_moe_w1_tc: CUfunction,
+    mxfp4_moe_w2_tc: CUfunction,
     gdp_chain_fused: CUfunction,
+    gdp_conv1d_silu_prefill: CUfunction,
+    gdp_conv1d_save_state: CUfunction,
+    gdp_log_decay_batch: CUfunction,
+    gdp_prefill_recur: CUfunction,
+    gdp_gated_rms_norm_batch: CUfunction,
     gdp_rollback_snap: CUfunction,
     kv_write_fp8_batch: CUfunction,
-    sparse_mqa_fp8_batch: CUfunction,
+    sparse_mqa_fp8_tiled: CUfunction,
+    sparse_mqa_fp8_tc: CUfunction,
     mtp_prep_input: CUfunction,
     mtp_advance_step: CUfunction,
     add_rms_norm: CUfunction,
     add_bf16: CUfunction,
     argmax_bf16_batch: CUfunction,
+    sample_topp_bf16: CUfunction,
+    mtp_verify_sample: CUfunction,
 
     pub fn load(c: *const Cuda, cubin: []const u8) !Kernels {
         const mod = try c.loadModule(cubin);
@@ -46,27 +62,43 @@ pub const Kernels = struct {
             .mod = mod,
             .embed_init_batch = try c.getFn(mod, "tf_ml5_embed_init_batch"),
             .wide_read_rms_norm = try c.getFn(mod, "tf_ml5_wide_read_rms_norm"),
+            .wide_read_dual_rms_norm = try c.getFn(mod, "tf_ml5_wide_read_dual_rms_norm"),
+            .wide_write_read_rms_norm = try c.getFn(mod, "tf_ml5_wide_write_read_rms_norm"),
             .wide_write = try c.getFn(mod, "tf_ml5_wide_write"),
             .rms_norm = try c.getFn(mod, "tf_ml5_rms_norm"),
             .clamped_relu2 = try c.getFn(mod, "tf_ml5_clamped_relu2"),
             .quantize_bf16_to_fp8 = try c.getFn(mod, "tf_ml5_quantize_bf16_to_fp8"),
+            .quant_x_fp8_row = try c.getFn(mod, "tf_ml5_quant_x_fp8_row"),
+            .epilogue_scale_bf16_inplace = try c.getFn(mod, "tf_ml5_epilogue_scale_bf16_inplace"),
+            .f32_to_bf16 = try c.getFn(mod, "tf_ml5_f32_to_bf16"),
             .fp8_gemm_n2 = try c.getFn(mod, "tf_ml5_fp8_gemm_n2"),
             .fp8_lm_head_argmax_part = try c.getFn(mod, "tf_ml5_fp8_lm_head_argmax_part"),
             .argmax_reduce = try c.getFn(mod, "tf_ml5_argmax_reduce"),
             .bf16_gemm_batch = try c.getFn(mod, "tf_ml5_bf16_gemm_batch"),
             .bf16_gemm_batch_f32out = try c.getFn(mod, "tf_ml5_bf16_gemm_batch_f32out"),
             .router_topk = try c.getFn(mod, "tf_ml5_router_topk"),
-            .mxfp4_moe_w1_relu2_batch = try c.getFn(mod, "tf_ml5_mxfp4_moe_w1_relu2_batch"),
-            .mxfp4_moe_w2_accum_batch = try c.getFn(mod, "tf_ml5_mxfp4_moe_w2_accum_batch"),
+            .mxfp4_moe_w1_vec = try c.getFn(mod, "tf_ml5_mxfp4_moe_w1_vec"),
+            .mxfp4_moe_w2_vec = try c.getFn(mod, "tf_ml5_mxfp4_moe_w2_vec"),
+            .moe_build_tiles = try c.getFn(mod, "tf_ml5_moe_build_tiles"),
+            .mxfp4_moe_w1_tc = try c.getFn(mod, "tf_ml5_mxfp4_moe_w1_tc"),
+            .mxfp4_moe_w2_tc = try c.getFn(mod, "tf_ml5_mxfp4_moe_w2_tc"),
             .gdp_chain_fused = try c.getFn(mod, "tf_ml5_gdp_chain_fused"),
+            .gdp_conv1d_silu_prefill = try c.getFn(mod, "tf_ml5_gdp_conv1d_silu_prefill"),
+            .gdp_conv1d_save_state = try c.getFn(mod, "tf_ml5_gdp_conv1d_save_state"),
+            .gdp_log_decay_batch = try c.getFn(mod, "tf_ml5_gdp_log_decay_batch"),
+            .gdp_prefill_recur = try c.getFn(mod, "tf_ml5_gdp_prefill_recur"),
+            .gdp_gated_rms_norm_batch = try c.getFn(mod, "tf_ml5_gdp_gated_rms_norm_batch"),
             .gdp_rollback_snap = try c.getFn(mod, "tf_ml5_gdp_rollback_snap"),
             .kv_write_fp8_batch = try c.getFn(mod, "tf_ml5_kv_write_fp8_batch"),
-            .sparse_mqa_fp8_batch = try c.getFn(mod, "tf_ml5_sparse_mqa_fp8_batch"),
+            .sparse_mqa_fp8_tiled = try c.getFn(mod, "tf_ml5_sparse_mqa_fp8_tiled"),
+            .sparse_mqa_fp8_tc = try c.getFn(mod, "tf_ml5_sparse_mqa_fp8_tc"),
             .mtp_prep_input = try c.getFn(mod, "tf_ml5_mtp_prep_input"),
             .mtp_advance_step = try c.getFn(mod, "tf_ml5_mtp_advance_step"),
             .add_rms_norm = try c.getFn(mod, "tf_ml5_add_rms_norm"),
             .add_bf16 = try c.getFn(mod, "tf_ml5_add_bf16"),
             .argmax_bf16_batch = try c.getFn(mod, "tf_ml5_argmax_bf16_batch"),
+            .sample_topp_bf16 = try c.getFn(mod, "tf_ml5_sample_topp_bf16"),
+            .mtp_verify_sample = try c.getFn(mod, "tf_ml5_mtp_verify_sample"),
         };
     }
 };
@@ -279,9 +311,22 @@ pub fn allocRuntimeBuffers(self: anytype) !void {
     self.latent_in = try self.trackAlloc(mb * latent * 2);
     self.moe_inter = try self.trackAlloc(mb * @as(usize, cfg.moe.num_experts_per_tok) * hidden_e * 2);
     self.latent_out = try self.trackAlloc(mb * latent * 2);
+    self.latent_out_f32 = try self.trackAlloc(mb * latent * 4);
     self.latent_norm = try self.trackAlloc(mb * latent * 2);
-    self.logits_buf = try self.trackAlloc(ns * @as(usize, cfg.vocab_size) * 2);
+    self.moe_offsets = try self.trackAlloc((E + 1) * 4);
+    self.moe_sorted_tok = try self.trackAlloc(mb * @as(usize, cfg.moe.num_experts_per_tok) * 4);
+    self.moe_sorted_slot = try self.trackAlloc(mb * @as(usize, cfg.moe.num_experts_per_tok) * 4);
+    const max_tiles: usize = E + (mb * @as(usize, cfg.moe.num_experts_per_tok)) / 128 + 64;
+    self.moe_tile_expert = try self.trackAlloc(max_tiles * 4);
+    self.moe_tile_start = try self.trackAlloc(max_tiles * 4);
+    self.moe_tile_cnt = try self.trackAlloc(max_tiles * 4);
+    self.moe_num_tiles = try self.trackAlloc(4);
+    self.logits_buf = try self.trackAlloc(@max(ns, 4) * @as(usize, cfg.vocab_size) * 2);
     self.argmax_buf = try self.trackAlloc(mb * 4);
+    self.d_temps = try self.trackAlloc(MAX_DECODE_SLOTS * 4);
+    self.d_top_ps = try self.trackAlloc(MAX_DECODE_SLOTS * 4);
+    self.d_min_ps = try self.trackAlloc(MAX_DECODE_SLOTS * 4);
+    self.d_seeds = try self.trackAlloc(MAX_DECODE_SLOTS * 8);
 }
 
 pub fn loadShards(eng: anytype, io: std.Io, dir: []const u8) !void {
@@ -379,60 +424,79 @@ pub fn loadShards(eng: anytype, io: std.Io, dir: []const u8) !void {
     }
 }
 
-fn bf16ToF32(bits: u16) f32 {
-    return @bitCast(@as(u32, bits) << 16);
+pub fn launchSampleTopp(
+    eng: anytype,
+    logits: CUdeviceptr,
+    temps: []const f32,
+    top_ps: []const f32,
+    min_ps: []const f32,
+    seeds: []const u64,
+    out_ids: CUdeviceptr,
+    B: i32,
+) !void {
+    const bu: usize = @intCast(B);
+    try eng.cuda.htodAsync(eng.d_temps, std.mem.sliceAsBytes(temps[0..bu]), eng.stream);
+    try eng.cuda.htodAsync(eng.d_top_ps, std.mem.sliceAsBytes(top_ps[0..bu]), eng.stream);
+    try eng.cuda.htodAsync(eng.d_min_ps, std.mem.sliceAsBytes(min_ps[0..bu]), eng.stream);
+    try eng.cuda.htodAsync(eng.d_seeds, std.mem.sliceAsBytes(seeds[0..bu]), eng.stream);
+    var pl = logits;
+    var pt = eng.d_temps;
+    var ptp = eng.d_top_ps;
+    var pmp = eng.d_min_ps;
+    var psd = eng.d_seeds;
+    var po = out_ids;
+    var pb = B;
+    var pv: i32 = @intCast(eng.cfg.vocab_size);
+    var args = [_]?*anyopaque{ &pl, &pt, &ptp, &pmp, &psd, &po, &pb, &pv };
+    try eng.cuda.launchOn(eng.stream, eng.k.sample_topp_bf16, .{ @intCast(B), 1, 1 }, .{ 256, 1, 1 }, 0, &args);
 }
 
-pub fn sampleBf16Logits(raw: []const u16, temperature: f32, top_p: f32, rng: *std.Random.DefaultPrng) u32 {
-    const K = 64;
-    var vals: [K]f32 = @splat(-1e30);
-    var ids: [K]u32 = @splat(0);
-    for (raw, 0..) |b, i| {
-        const v = bf16ToF32(b);
-        if (v > vals[K - 1]) {
-            var p: usize = K - 1;
-            while (p > 0 and v > vals[p - 1]) : (p -= 1) {
-                vals[p] = vals[p - 1];
-                ids[p] = ids[p - 1];
-            }
-            vals[p] = v;
-            ids[p] = @intCast(i);
-        }
-    }
-    const max_v = vals[0];
-    const inv_t = 1.0 / @max(temperature, 1e-5);
-    var probs: [K]f32 = undefined;
-    var sum: f32 = 0.0;
-    for (0..K) |i| {
-        const p = @exp((vals[i] - max_v) * inv_t);
-        probs[i] = p;
-        sum += p;
-    }
-    if (sum <= 0.0) return ids[0];
-    for (0..K) |i| probs[i] /= sum;
-
-    const clamped_p = std.math.clamp(top_p, 0.01, 1.0);
-    var cum: f32 = 0.0;
-    var cutoff: usize = K;
-    for (0..K) |i| {
-        cum += probs[i];
-        if (cum >= clamped_p) {
-            cutoff = i + 1;
-            break;
-        }
-    }
-    var sub_sum: f32 = 0.0;
-    for (0..cutoff) |i| sub_sum += probs[i];
-    const r = rng.random().float(f32) * sub_sum;
-    var acc: f32 = 0.0;
-    for (0..cutoff) |i| {
-        acc += probs[i];
-        if (r <= acc) return ids[i];
-    }
-    return ids[cutoff - 1];
+fn bucketM(B: i32) i32 {
+    if (B <= 32) return 32;
+    if (B <= 64) return 64;
+    if (B <= 128) return 128;
+    if (B <= 256) return 256;
+    if (B <= 512) return 512;
+    if (B <= 1024) return 1024;
+    if (B <= 2048) return 2048;
+    return 4096;
 }
 
 pub fn gemmFp8(eng: anytype, lin: Fp8Linear, x: CUdeviceptr, y: CUdeviceptr, B: i32, N: i32, K: i32) !void {
+    return gemmFp8Opt(eng, lin, x, y, B, N, K, false);
+}
+
+pub fn gemmFp8Reuse(eng: anytype, lin: Fp8Linear, x: CUdeviceptr, y: CUdeviceptr, B: i32, N: i32, K: i32) !void {
+    return gemmFp8Opt(eng, lin, x, y, B, N, K, true);
+}
+
+fn gemmFp8Opt(eng: anytype, lin: Fp8Linear, x: CUdeviceptr, y: CUdeviceptr, B: i32, N: i32, K: i32, reuse_x: bool) !void {
+    if (B >= 16 and B <= @as(i32, @intCast(MAX_PREFILL_CHUNK)) and eng.cublas != null) {
+        const m_pad: i32 = bucketM(B);
+        var clt = &eng.cublas.?;
+        if (!reuse_x) {
+            var px = x;
+            var pdst = clt.fp8_x;
+            var psc = clt.fp8_x_scale;
+            var pm = B;
+            var pmp = m_pad;
+            var pk = K;
+            var args = [_]?*anyopaque{ &px, &pdst, &psc, &pm, &pmp, &pk };
+            try eng.cuda.launchOn(eng.stream, eng.k.quant_x_fp8_row, .{ @intCast(m_pad), 1, 1 }, .{ 256, 1, 1 }, 0, &args);
+        }
+        const rc = clt.runFp8(lin.w, lin.scale, y, @intCast(m_pad), @intCast(N), @intCast(K), eng.stream);
+        if (rc == 1) {
+            var py = y;
+            var pws = lin.scale;
+            var pxs = clt.fp8_x_scale;
+            var pm = B;
+            var pn = N;
+            var args = [_]?*anyopaque{ &py, &pws, &pxs, &pm, &pn };
+            const tot2: u32 = @intCast(@as(usize, @intCast(B)) * @as(usize, @intCast(@divTrunc(N, 2))));
+            try eng.cuda.launchOn(eng.stream, eng.k.epilogue_scale_bf16_inplace, .{ (tot2 + 255) / 256, 1, 1 }, .{ 256, 1, 1 }, 0, &args);
+            return;
+        }
+    }
     var pw = lin.w;
     var psc = lin.scale;
     var px = x;
@@ -441,10 +505,13 @@ pub fn gemmFp8(eng: anytype, lin: Fp8Linear, x: CUdeviceptr, y: CUdeviceptr, B: 
     var pn = N;
     var pk = K;
     var args = [_]?*anyopaque{ &pw, &psc, &px, &py, &pb, &pn, &pk };
-    try eng.cuda.launchOn(eng.stream, eng.k.fp8_gemm_n2, .{ @intCast(@divTrunc(N + 3, 4)), @intCast(@divTrunc(B + 15, 16)), 1 }, .{ 128, 1, 1 }, 0, &args);
+    try eng.cuda.launchOn(eng.stream, eng.k.fp8_gemm_n2, .{ @intCast(@divTrunc(N + 3, 4)), @intCast(@divTrunc(B + 7, 8)), 1 }, .{ 128, 1, 1 }, 0, &args);
 }
 
 pub fn gemmBf16(eng: anytype, w: CUdeviceptr, x: CUdeviceptr, y: CUdeviceptr, B: i32, N: i32, K: i32) !void {
+    if (B >= 16 and B <= @as(i32, @intCast(MAX_PREFILL_CHUNK)) and eng.cublas != null) {
+        if (eng.cublas.?.runBf16(w, x, y, @intCast(B), @intCast(N), @intCast(K), false, eng.stream)) return;
+    }
     var pw = w;
     var px = x;
     var py = y;
@@ -456,6 +523,9 @@ pub fn gemmBf16(eng: anytype, w: CUdeviceptr, x: CUdeviceptr, y: CUdeviceptr, B:
 }
 
 pub fn gemmF32(eng: anytype, w: CUdeviceptr, x: CUdeviceptr, y: CUdeviceptr, B: i32, N: i32, K: i32) !void {
+    if (B >= 16 and B <= @as(i32, @intCast(MAX_PREFILL_CHUNK)) and eng.cublas != null) {
+        if (eng.cublas.?.runBf16(w, x, y, @intCast(B), @intCast(N), @intCast(K), true, eng.stream)) return;
+    }
     var pw = w;
     var px = x;
     var py = y;
@@ -476,7 +546,57 @@ pub fn wideReadNorm(eng: anytype, read_logit: CUdeviceptr, norm_w: CUdeviceptr, 
     var dim: i32 = @intCast(eng.cfg.dim);
     var eps: f32 = eng.cfg.norm_eps;
     var args = [_]?*anyopaque{ &p_st, &p_rl, &p_nw, &p_out, &rows, &num_res, &dim, &eps };
-    try eng.cuda.launchOn(eng.stream, eng.k.wide_read_rms_norm, .{ @intCast(B), 1, 1 }, .{ 256, 1, 1 }, (eng.cfg.dim + 256) * 4, &args);
+    try eng.cuda.launchOn(eng.stream, eng.k.wide_read_rms_norm, .{ @intCast(B), 1, 1 }, .{ 256, 1, 1 }, 0, &args);
+}
+
+pub fn wideReadDualNorm(
+    eng: anytype,
+    rl0: CUdeviceptr,
+    nw0: CUdeviceptr,
+    out0: CUdeviceptr,
+    rl1: CUdeviceptr,
+    nw1: CUdeviceptr,
+    out1: CUdeviceptr,
+    B: i32,
+) !void {
+    var p_st = eng.streams;
+    var p_rl0 = rl0;
+    var p_nw0 = nw0;
+    var p_o0 = out0;
+    var p_rl1 = rl1;
+    var p_nw1 = nw1;
+    var p_o1 = out1;
+    var rows = B;
+    var num_res: i32 = @intCast(eng.cfg.wide_residual.num_residuals);
+    var dim: i32 = @intCast(eng.cfg.dim);
+    var eps: f32 = eng.cfg.norm_eps;
+    var args = [_]?*anyopaque{ &p_st, &p_rl0, &p_nw0, &p_o0, &p_rl1, &p_nw1, &p_o1, &rows, &num_res, &dim, &eps };
+    try eng.cuda.launchOn(eng.stream, eng.k.wide_read_dual_rms_norm, .{ @intCast(B), 1, 1 }, .{ 256, 1, 1 }, 0, &args);
+}
+
+pub fn wideWriteReadNorm(
+    eng: anytype,
+    update: CUdeviceptr,
+    conn: WideConnWeights,
+    read_logit: CUdeviceptr,
+    norm_w: CUdeviceptr,
+    out: CUdeviceptr,
+    B: i32,
+) !void {
+    var p_st = eng.streams;
+    var p_up = update;
+    var p_wl = conn.write_logit;
+    var p_rl = conn.retention_logit;
+    var p_rd = read_logit;
+    var p_nw = norm_w;
+    var p_out = out;
+    var rows = B;
+    var num_res: i32 = @intCast(eng.cfg.wide_residual.num_residuals);
+    var dim: i32 = @intCast(eng.cfg.dim);
+    var mf: f32 = eng.cfg.wide_residual.max_forget;
+    var eps: f32 = eng.cfg.norm_eps;
+    var args = [_]?*anyopaque{ &p_st, &p_up, &p_wl, &p_rl, &p_rd, &p_nw, &p_out, &rows, &num_res, &dim, &mf, &eps };
+    try eng.cuda.launchOn(eng.stream, eng.k.wide_write_read_rms_norm, .{ @intCast(B), 1, 1 }, .{ 256, 1, 1 }, 0, &args);
 }
 
 pub fn wideWrite(eng: anytype, update: CUdeviceptr, conn: WideConnWeights, B: i32) !void {
@@ -489,8 +609,8 @@ pub fn wideWrite(eng: anytype, update: CUdeviceptr, conn: WideConnWeights, B: i3
     var dim: i32 = @intCast(eng.cfg.dim);
     var mf: f32 = eng.cfg.wide_residual.max_forget;
     var args = [_]?*anyopaque{ &p_st, &p_up, &p_wl, &p_rl, &rows, &num_res, &dim, &mf };
-    const total: u32 = @intCast(@as(usize, @intCast(B)) * eng.cfg.dim);
-    try eng.cuda.launchOn(eng.stream, eng.k.wide_write, .{ (total + 255) / 256, 1, 1 }, .{ 256, 1, 1 }, 0, &args);
+    const total4: u32 = @intCast(@as(usize, @intCast(B)) * (eng.cfg.dim / 4));
+    try eng.cuda.launchOn(eng.stream, eng.k.wide_write, .{ (total4 + 255) / 256, 1, 1 }, .{ 256, 1, 1 }, 0, &args);
 }
 
 pub fn clampedRelu2(eng: anytype, x: CUdeviceptr, out: CUdeviceptr, n: i64) !void {
@@ -526,34 +646,97 @@ pub fn recordMoeWeights(self: anytype, m: *const MoeWeights, B: i32, dim: i32) !
         try self.cuda.launchOn(self.stream, self.k.router_topk, .{ @intCast(B), 1, 1 }, .{ 32, 1, 1 }, 0, &args);
     }
     try gemmFp8(self, m.down_proj, self.shortcut_buf, self.latent_in, B, latent, dim);
-    {
-        var px = self.latent_in;
-        var pc = m.w1_codes;
-        var ps = m.w1_scales;
-        var pids = self.top_ids;
-        var po = self.moe_inter;
-        var pB = B;
-        var ptk = topk;
-        var pn = hidden_e;
-        var pk = latent;
-        var psc: f32 = self.cfg.squared_relu_tanh_clamp_scale;
-        var pinv: f32 = 1.0 / psc;
-        var args = [_]?*anyopaque{ &px, &pc, &ps, &pids, &po, &pB, &ptk, &pn, &pk, &psc, &pinv };
-        try self.cuda.launchOn(self.stream, self.k.mxfp4_moe_w1_relu2_batch, .{ @intCast(@divTrunc(hidden_e + 3, 4)), @intCast(topk), @intCast(B) }, .{ 128, 1, 1 }, 0, &args);
-    }
-    {
-        var px = self.moe_inter;
-        var pc = m.w2_codes;
-        var ps = m.w2_scales;
-        var pids = self.top_ids;
-        var pwts = self.top_weights;
-        var po = self.latent_out;
-        var pB = B;
-        var pn = latent;
-        var pk = hidden_e;
-        var ptk = topk;
-        var args = [_]?*anyopaque{ &px, &pc, &ps, &pids, &pwts, &po, &pB, &pn, &pk, &ptk };
-        try self.cuda.launchOn(self.stream, self.k.mxfp4_moe_w2_accum_batch, .{ @intCast(@divTrunc(latent + 3, 4)), @intCast(B), 1 }, .{ 128, 1, 1 }, 0, &args);
+    if (B >= 32) {
+        const max_t: u32 = @intCast(@as(usize, @intCast(E)) + (@as(usize, @intCast(B)) * @as(usize, @intCast(topk))) / 128 + 16);
+        {
+            var pids = self.top_ids;
+            var pst = self.moe_sorted_tok;
+            var pss = self.moe_sorted_slot;
+            var pte = self.moe_tile_expert;
+            var pts = self.moe_tile_start;
+            var ptc = self.moe_tile_cnt;
+            var pnt = self.moe_num_tiles;
+            var pB = B;
+            var ptk = topk;
+            var pe = E;
+            var args = [_]?*anyopaque{ &pids, &pst, &pss, &pte, &pts, &ptc, &pnt, &pB, &ptk, &pe };
+            try self.cuda.launchOn(self.stream, self.k.moe_build_tiles, .{ 1, 1, 1 }, .{ 512, 1, 1 }, 0, &args);
+        }
+        {
+            var px = self.latent_in;
+            var pc = m.w1_codes;
+            var ps = m.w1_scales;
+            var pst = self.moe_sorted_tok;
+            var pss = self.moe_sorted_slot;
+            var pte = self.moe_tile_expert;
+            var pts = self.moe_tile_start;
+            var ptc = self.moe_tile_cnt;
+            var pnt = self.moe_num_tiles;
+            var po = self.moe_inter;
+            var ptk = topk;
+            var pn = hidden_e;
+            var pk = latent;
+            var psc: f32 = self.cfg.squared_relu_tanh_clamp_scale;
+            var pinv: f32 = 1.0 / psc;
+            var args = [_]?*anyopaque{ &px, &pc, &ps, &pst, &pss, &pte, &pts, &ptc, &pnt, &po, &ptk, &pn, &pk, &psc, &pinv };
+            try self.cuda.launchOn(self.stream, self.k.mxfp4_moe_w1_tc, .{ @intCast(@divTrunc(hidden_e + 63, 64)), max_t, 1 }, .{ 512, 1, 1 }, 0, &args);
+        }
+        try self.cuda.zeroAsync(self.latent_out_f32, @as(usize, @intCast(B)) * @as(usize, @intCast(latent)) * 4, self.stream);
+        {
+            var px = self.moe_inter;
+            var pc = m.w2_codes;
+            var ps = m.w2_scales;
+            var pst = self.moe_sorted_tok;
+            var pss = self.moe_sorted_slot;
+            var pte = self.moe_tile_expert;
+            var pts = self.moe_tile_start;
+            var ptc = self.moe_tile_cnt;
+            var pnt = self.moe_num_tiles;
+            var pwts = self.top_weights;
+            var po = self.latent_out_f32;
+            var ptk = topk;
+            var pn = latent;
+            var pk = hidden_e;
+            var args = [_]?*anyopaque{ &px, &pc, &ps, &pst, &pss, &pte, &pts, &ptc, &pnt, &pwts, &po, &ptk, &pn, &pk };
+            try self.cuda.launchOn(self.stream, self.k.mxfp4_moe_w2_tc, .{ @intCast(@divTrunc(latent + 63, 64)), max_t, 1 }, .{ 512, 1, 1 }, 0, &args);
+        }
+        {
+            var pin = self.latent_out_f32;
+            var po = self.latent_out;
+            var pn: i64 = @as(i64, B) * latent;
+            var args = [_]?*anyopaque{ &pin, &po, &pn };
+            try self.cuda.launchOn(self.stream, self.k.f32_to_bf16, .{ @intCast(@divTrunc(pn + 255, 256)), 1, 1 }, .{ 256, 1, 1 }, 0, &args);
+        }
+    } else {
+        {
+            var px = self.latent_in;
+            var pc = m.w1_codes;
+            var ps = m.w1_scales;
+            var pids = self.top_ids;
+            var po = self.moe_inter;
+            var pB = B;
+            var ptk = topk;
+            var pn = hidden_e;
+            var pk = latent;
+            var psc: f32 = self.cfg.squared_relu_tanh_clamp_scale;
+            var pinv: f32 = 1.0 / psc;
+            var args = [_]?*anyopaque{ &px, &pc, &ps, &pids, &po, &pB, &ptk, &pn, &pk, &psc, &pinv };
+            try self.cuda.launchOn(self.stream, self.k.mxfp4_moe_w1_vec, .{ @intCast(@divTrunc(hidden_e + 3, 4)), @intCast(topk), @intCast(B) }, .{ 128, 1, 1 }, 0, &args);
+        }
+        {
+            var px = self.moe_inter;
+            var pc = m.w2_codes;
+            var ps = m.w2_scales;
+            var pids = self.top_ids;
+            var pwts = self.top_weights;
+            var po = self.latent_out;
+            var pB = B;
+            var pn = latent;
+            var pk = hidden_e;
+            var ptk = topk;
+            var args = [_]?*anyopaque{ &px, &pc, &ps, &pids, &pwts, &po, &pB, &pn, &pk, &ptk };
+            try self.cuda.launchOn(self.stream, self.k.mxfp4_moe_w2_vec, .{ @intCast(@divTrunc(latent + 3, 4)), @intCast(B), 1 }, .{ 128, 1, 1 }, 0, &args);
+        }
     }
     {
         var px = self.latent_out;

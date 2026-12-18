@@ -363,6 +363,7 @@ fn handleCompletions(
     const max_tokens = getJsonU32(o, "max_tokens", getJsonU32(o, "max_completion_tokens", 1024));
     const temperature = getJsonF32(o, "temperature", 0.0);
     const top_p = getJsonF32(o, "top_p", 0.95);
+    const min_p = getJsonF32(o, "min_p", 0.0);
     const stream = getJsonBool(o, "stream", false);
 
     // Encode prompt / messages into Tekken v15 token IDs
@@ -415,6 +416,7 @@ fn handleCompletions(
         .max_tokens = max_tokens,
         .temperature = temperature,
         .top_p = top_p,
+        .min_p = min_p,
         .rng = rng.*,
     };
     defer {

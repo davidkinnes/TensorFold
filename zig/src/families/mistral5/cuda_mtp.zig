@@ -51,6 +51,10 @@ pub const MtpRuntime = struct {
     d_mtp_pos: CUdeviceptr = 0,
     d_mtp_out_ids: CUdeviceptr = 0,
     d_all_drafts: CUdeviceptr = 0,
+    draft_logits: CUdeviceptr = 0,
+    d_sample_out: CUdeviceptr = 0,
+    d_sample_nacc: CUdeviceptr = 0,
+    prev_chunk_h: CUdeviceptr = 0,
 };
 
 pub fn resolveMtpTarget(mtp: *MtpRuntime, cfg: *const config_mod.Config, name: []const u8) ?types.Target {
@@ -145,6 +149,10 @@ pub fn allocRuntime(eng: anytype) !void {
     eng.mtp.d_mtp_pos = try eng.trackAlloc(max_m * 4);
     eng.mtp.d_mtp_out_ids = try eng.trackAlloc(max_m * 4);
     eng.mtp.d_all_drafts = try eng.trackAlloc(MTP_DEPTH * MAX_VERIFY_SEQS * 4);
+    eng.mtp.draft_logits = try eng.trackAlloc(MTP_DEPTH * @as(usize, cfg.vocab_size) * 2);
+    eng.mtp.d_sample_out = try eng.trackAlloc(VERIFY_K * 4);
+    eng.mtp.d_sample_nacc = try eng.trackAlloc(4);
+    eng.mtp.prev_chunk_h = try eng.trackAlloc(dim * 2);
 }
 
 pub fn launchFusedLmHeadArgmax(eng: anytype, x_ptr: CUdeviceptr, out_ids_ptr: CUdeviceptr, B: i32) !void {
@@ -160,7 +168,7 @@ pub fn launchFusedLmHeadArgmax(eng: anytype, x_ptr: CUdeviceptr, out_ids_ptr: CU
     var pk = dim;
     var pnp = LM_ARGMAX_PARTS;
     var args1 = [_]?*anyopaque{ &pw, &psc, &px, &pv, &pi, &pb, &pvoc, &pk, &pnp };
-    const gy: u32 = @intCast(@divTrunc(B + 15, 16));
+    const gy: u32 = @intCast(@divTrunc(B + 7, 8));
     try eng.cuda.launchOn(eng.stream, eng.k.fp8_lm_head_argmax_part, .{ @intCast(LM_ARGMAX_PARTS), gy, 1 }, .{ 128, 1, 1 }, 0, &args1);
 
     var po = out_ids_ptr;
@@ -215,8 +223,8 @@ pub fn recordMtpLayer(eng: anytype, h_in_ptr: CUdeviceptr, h_out_ptr: CUdevicept
     const q_total: i32 = @intCast(eng.cfg.n_heads * eng.cfg.head_dim);
     const hd: i32 = @intCast(eng.cfg.head_dim);
     try types.gemmFp8(eng, w.mqa.wq, eng.norm_buf, eng.mqa_q, B, q_total, dim);
-    try types.gemmFp8(eng, w.mqa.wk, eng.norm_buf, eng.mqa_k, B, hd, dim);
-    try types.gemmFp8(eng, w.mqa.wv, eng.norm_buf, eng.mqa_v, B, hd, dim);
+    try types.gemmFp8Reuse(eng, w.mqa.wk, eng.norm_buf, eng.mqa_k, B, hd, dim);
+    try types.gemmFp8Reuse(eng, w.mqa.wv, eng.norm_buf, eng.mqa_v, B, hd, dim);
     {
         var pk = eng.mqa_k;
         var pv = eng.mqa_v;
@@ -247,8 +255,13 @@ pub fn recordMtpLayer(eng: anytype, h_in_ptr: CUdeviceptr, h_out_ptr: CUdevicept
         var phd = hd;
         var ptk: i32 = @intCast(eng.cfg.dsa.topk);
         var pscale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(eng.cfg.head_dim)));
-        var args = [_]?*anyopaque{ &pq, &pkc, &pks, &pvc, &pvs, &po, &psl, &ppos, &pB, &pms, &pnh, &phd, &ptk, &pscale };
-        try eng.cuda.launchOn(eng.stream, eng.k.sparse_mqa_fp8_batch, .{ eng.cfg.n_heads, @intCast(B), 1 }, .{ eng.cfg.head_dim, 1, 1 }, eng.cfg.head_dim * 4, &args);
+        if (B >= 32 and eng.cfg.n_heads == 16 and eng.cfg.head_dim == 256) {
+            var args = [_]?*anyopaque{ &pq, &pkc, &pks, &pvc, &pvs, &po, &psl, &ppos, &pB, &pms, &pnh, &ptk, &pscale };
+            try eng.cuda.launchOn(eng.stream, eng.k.sparse_mqa_fp8_tc, .{ @intCast(@divTrunc(B + 1, 2)), 1, 1 }, .{ 128, 1, 1 }, 0, &args);
+        } else {
+            var args = [_]?*anyopaque{ &pq, &pkc, &pks, &pvc, &pvs, &po, &psl, &ppos, &pB, &pms, &pnh, &phd, &ptk, &pscale };
+            try eng.cuda.launchOn(eng.stream, eng.k.sparse_mqa_fp8_tiled, .{ (eng.cfg.n_heads + 7) / 8, @intCast(B), 1 }, .{ 256, 1, 1 }, 0, &args);
+        }
     }
     try types.gemmFp8(eng, w.mqa.wo, eng.mqa_out, eng.mixer_out, B, dim, q_total);
 
@@ -392,6 +405,112 @@ pub fn forwardMtpBatch(
         try self.cuda.htodAsync(self.mtp.d_mtp_slots, std.mem.sliceAsBytes(r_slots[0..r_cnt]), self.stream);
         try self.cuda.htodAsync(self.mtp.d_mtp_pos, std.mem.sliceAsBytes(r_pos[0..r_cnt]), self.stream);
         try recordMtpLayer(self, self.mtp.h_cur, self.mtp.h_next, @intCast(r_cnt), false);
+        try self.cuda.syncStream(self.stream);
+    }
+}
+
+/// Lossless sampled MTP-3 speculative decode for B==1 (temperature > 0, top_p >= 0.999, any min_p).
+pub fn forwardMtpSampled(
+    self: anytype,
+    slot: i32,
+    cur_token: i32,
+    pos: i32,
+    temp: f32,
+    top_p: f32,
+    min_p: f32,
+    rng: *std.Random.DefaultPrng,
+    out_tokens: *[VERIFY_K]u32,
+    out_count: *usize,
+) !void {
+    const sl: usize = @intCast(slot);
+    const dim_bytes: usize = self.cfg.dim * 2;
+    const vocab: usize = self.cfg.vocab_size;
+    const vocab_bytes: usize = vocab * 2;
+
+    try self.cuda.dtodAsync(self.mtp.h_cur, self.mtp.slot_base_h + sl * dim_bytes, dim_bytes, self.stream);
+    const step_pos = [_]i32{pos - 1};
+    const sl_arr = [_]i32{slot};
+    const ct_arr = [_]i32{cur_token};
+    var v_tids: [VERIFY_K]i32 = .{ cur_token, 0, 0, 0 };
+    var v_slots: [VERIFY_K]i32 = .{ slot, slot, slot, slot };
+    var v_pos: [VERIFY_K]i32 = .{ pos, pos + 1, pos + 2, pos + 3 };
+
+    try self.cuda.htodAsync(self.mtp.d_mtp_slots, std.mem.sliceAsBytes(&sl_arr), self.stream);
+    try self.cuda.htodAsync(self.mtp.d_mtp_tids, std.mem.sliceAsBytes(&ct_arr), self.stream);
+    try self.cuda.htodAsync(self.mtp.d_mtp_pos, std.mem.sliceAsBytes(&step_pos), self.stream);
+    try self.cuda.htodAsync(self.d_seq_slots, std.mem.sliceAsBytes(&sl_arr), self.stream);
+    try self.cuda.htodAsync(self.d_token_ids, std.mem.sliceAsBytes(&v_tids), self.stream);
+    try self.cuda.htodAsync(self.d_slot_ids, std.mem.sliceAsBytes(&v_slots), self.stream);
+    try self.cuda.htodAsync(self.d_positions, std.mem.sliceAsBytes(&v_pos), self.stream);
+
+    // 1. Draft 3 tokens on GPU with sampled logits saved in mtp.draft_logits[0..2].
+    const t_arr = [_]f32{temp};
+    const tp_arr = [_]f32{top_p};
+    const mp_arr = [_]f32{min_p};
+    var sd_arrs: [MTP_DEPTH][1]u64 = undefined;
+    for (0..MTP_DEPTH) |d| sd_arrs[d] = .{rng.random().int(u64)};
+    for (0..MTP_DEPTH) |d| {
+        const h_in = if (d % 2 == 0) self.mtp.h_cur else self.mtp.h_next;
+        const h_out = if (d % 2 == 0) self.mtp.h_next else self.mtp.h_cur;
+        try recordMtpLayer(self, h_in, h_out, 1, false);
+        const dl_ptr = self.mtp.draft_logits + d * vocab_bytes;
+        try types.gemmFp8(self, self.lm_head, h_out, dl_ptr, 1, @intCast(vocab), @intCast(self.cfg.dim));
+        try types.launchSampleTopp(self, dl_ptr, &t_arr, &tp_arr, &mp_arr, &sd_arrs[d], self.mtp.d_mtp_out_ids, 1);
+        var pdo = self.mtp.d_mtp_out_ids;
+        var pmt = self.mtp.d_mtp_tids;
+        var pmp = self.mtp.d_mtp_pos;
+        var pvt = self.d_token_ids;
+        var pad = self.mtp.d_all_drafts;
+        var pS: i32 = 1;
+        var pst: i32 = @intCast(d);
+        var args = [_]?*anyopaque{ &pdo, &pmt, &pmp, &pvt, &pad, &pS, &pst };
+        try self.cuda.launchOn(self.stream, self.k.mtp_advance_step, .{ 1, 1, 1 }, .{ 32, 1, 1 }, 0, &args);
+    }
+
+    // 2. Run 4-token base verify CUDA Graph writing logits_buf[0..3].
+    try cuda_api.check(self.cuda.cuGraphLaunch(self.verify_sampled_graph.?, self.stream));
+
+    // 3. Exact GPU speculative rejection sampling (copies only 20 bytes back to CPU!).
+    {
+        var pdl = self.mtp.draft_logits;
+        var pbl = self.logits_buf;
+        var pdi = self.mtp.d_all_drafts;
+        var pt = temp;
+        var pmp = min_p;
+        var psd: u64 = rng.random().int(u64);
+        var pot = self.mtp.d_sample_out;
+        var pna = self.mtp.d_sample_nacc;
+        var pv: i32 = @intCast(vocab);
+        var args = [_]?*anyopaque{ &pdl, &pbl, &pdi, &pt, &pmp, &psd, &pot, &pna, &pv };
+        try self.cuda.launchOn(self.stream, self.k.mtp_verify_sample, .{ 1, 1, 1 }, .{ 256, 1, 1 }, 0, &args);
+    }
+
+    var h_toks: [VERIFY_K]i32 = undefined;
+    var h_nacc: i32 = 0;
+    try self.cuda.dtohAsync(std.mem.sliceAsBytes(&h_toks), self.mtp.d_sample_out, self.stream);
+    try self.cuda.dtohAsync(std.mem.asBytes(&h_nacc), self.mtp.d_sample_nacc, self.stream);
+    try self.cuda.syncStream(self.stream);
+
+    const n_acc: usize = @intCast(@max(0, @min(h_nacc, @as(i32, @intCast(MTP_DEPTH)))));
+    for (0..n_acc + 1) |k| out_tokens[k] = @intCast(h_toks[k]);
+    out_count.* = n_acc + 1;
+
+    try rollbackSlot(self, sl, 0, n_acc);
+    try self.cuda.dtodAsync(self.mtp.slot_base_h + sl * dim_bytes, self.mtp.verify_base_h + n_acc * dim_bytes, dim_bytes, self.stream);
+    if (n_acc > 0) {
+        var r_tids: [MTP_DEPTH]i32 = undefined;
+        var r_slots: [MTP_DEPTH]i32 = undefined;
+        var r_pos: [MTP_DEPTH]i32 = undefined;
+        for (0..n_acc) |j| {
+            r_tids[j] = h_toks[j];
+            r_slots[j] = slot;
+            r_pos[j] = pos + @as(i32, @intCast(j));
+            try self.cuda.dtodAsync(self.mtp.h_cur + j * dim_bytes, self.mtp.verify_base_h + j * dim_bytes, dim_bytes, self.stream);
+        }
+        try self.cuda.htodAsync(self.mtp.d_mtp_tids, std.mem.sliceAsBytes(r_tids[0..n_acc]), self.stream);
+        try self.cuda.htodAsync(self.mtp.d_mtp_slots, std.mem.sliceAsBytes(r_slots[0..n_acc]), self.stream);
+        try self.cuda.htodAsync(self.mtp.d_mtp_pos, std.mem.sliceAsBytes(r_pos[0..n_acc]), self.stream);
+        try recordMtpLayer(self, self.mtp.h_cur, self.mtp.h_next, @intCast(n_acc), false);
         try self.cuda.syncStream(self.stream);
     }
 }

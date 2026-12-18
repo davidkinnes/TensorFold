@@ -25,6 +25,7 @@ pub const Cuda = struct {
     cuMemAlloc_v2: *const fn (*CUdeviceptr, usize) callconv(.c) CUresult,
     cuMemFree_v2: *const fn (CUdeviceptr) callconv(.c) CUresult,
     cuMemsetD8_v2: *const fn (CUdeviceptr, u8, usize) callconv(.c) CUresult,
+    cuMemsetD8Async: *const fn (CUdeviceptr, u8, usize, CUstream) callconv(.c) CUresult,
     cuMemcpyHtoD_v2: *const fn (CUdeviceptr, *const anyopaque, usize) callconv(.c) CUresult,
     cuMemcpyDtoH_v2: *const fn (*anyopaque, CUdeviceptr, usize) callconv(.c) CUresult,
     cuMemcpyHtoDAsync_v2: *const fn (CUdeviceptr, *const anyopaque, usize, CUstream) callconv(.c) CUresult,
@@ -71,6 +72,7 @@ pub const Cuda = struct {
             .cuMemAlloc_v2 = lib.lookup(@TypeOf(@as(Cuda, undefined).cuMemAlloc_v2), "cuMemAlloc_v2") orelse return error.MissingCudaSymbol,
             .cuMemFree_v2 = lib.lookup(@TypeOf(@as(Cuda, undefined).cuMemFree_v2), "cuMemFree_v2") orelse return error.MissingCudaSymbol,
             .cuMemsetD8_v2 = lib.lookup(@TypeOf(@as(Cuda, undefined).cuMemsetD8_v2), "cuMemsetD8_v2") orelse return error.MissingCudaSymbol,
+            .cuMemsetD8Async = lib.lookup(@TypeOf(@as(Cuda, undefined).cuMemsetD8Async), "cuMemsetD8Async") orelse return error.MissingCudaSymbol,
             .cuMemcpyHtoD_v2 = lib.lookup(@TypeOf(@as(Cuda, undefined).cuMemcpyHtoD_v2), "cuMemcpyHtoD_v2") orelse return error.MissingCudaSymbol,
             .cuMemcpyDtoH_v2 = lib.lookup(@TypeOf(@as(Cuda, undefined).cuMemcpyDtoH_v2), "cuMemcpyDtoH_v2") orelse return error.MissingCudaSymbol,
             .cuMemcpyHtoDAsync_v2 = lib.lookup(@TypeOf(@as(Cuda, undefined).cuMemcpyHtoDAsync_v2), "cuMemcpyHtoDAsync_v2") orelse return error.MissingCudaSymbol,
@@ -113,6 +115,10 @@ pub const Cuda = struct {
 
     pub fn zero(self: *const Cuda, ptr: CUdeviceptr, bytes: usize) !void {
         try check(self.cuMemsetD8_v2(ptr, 0, bytes));
+    }
+
+    pub fn zeroAsync(self: *const Cuda, ptr: CUdeviceptr, bytes: usize, s: CUstream) !void {
+        try check(self.cuMemsetD8Async(ptr, 0, bytes, s));
     }
 
     pub fn htod(self: *const Cuda, dst: CUdeviceptr, src: []const u8) !void {
