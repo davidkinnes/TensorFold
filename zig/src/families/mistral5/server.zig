@@ -3,6 +3,7 @@ const std = @import("std");
 const engine_mod = @import("cuda_engine.zig");
 const sched_mod = @import("scheduler.zig");
 const chat_mod = @import("chat.zig");
+const tool_calls = @import("tool_calls.zig");
 const tekken = @import("tekken");
 const Allocator = std.mem.Allocator;
 
@@ -341,8 +342,16 @@ fn getJsonBool(o: std.json.ObjectMap, key: []const u8, default: bool) bool {
     return if (v == .bool) v.bool else default;
 }
 
+const SseSink = struct {
+    fd: c_int,
+
+    pub fn send(self: SseSink, frame: []const u8) !void {
+        try writeAll(self.fd, frame);
+    }
+};
+
 fn handleCompletions(
-    shared: *SharedState,
+    shared: anytype,
     fd: c_int,
     rng: *std.Random.DefaultPrng,
     req_id: u64,
@@ -367,33 +376,23 @@ fn handleCompletions(
     const stream = getJsonBool(o, "stream", false);
 
     // Encode prompt / messages into Tekken v15 token IDs
+    var request_arena = std.heap.ArenaAllocator.init(a);
+    defer request_arena.deinit();
+    const arena = request_arena.allocator();
+    var tools = tool_calls.Parser{ .arena = arena, .options = .{}, .request = req_id };
     var in_ids: []u32 = undefined;
     if (is_chat) {
-        const msgs_val = o.get("messages") orelse return sendJson(a, fd, "400 Bad Request", "{\"error\":\"missing messages\"}");
-        if (msgs_val != .array) return sendJson(a, fd, "400 Bad Request", "{\"error\":\"messages must be array\"}");
-        var msgs: std.ArrayList(chat_mod.Message) = .empty;
-        defer msgs.deinit(a);
-        for (msgs_val.array.items) |mv| {
-            if (mv != .object) continue;
-            const role = if (mv.object.get("role")) |rv| (if (rv == .string) rv.string else "user") else "user";
-            var content: []const u8 = "";
-            if (mv.object.get("content")) |cv| {
-                if (cv == .string) {
-                    content = cv.string;
-                } else if (cv == .array) {
-                    // Concatenate text parts for multimodal/OpenCode content arrays
-                    var joined: std.ArrayList(u8) = .empty;
-                    for (cv.array.items) |part| {
-                        if (part == .object) if (part.object.get("text")) |tv| if (tv == .string) {
-                            try joined.appendSlice(a, tv.string);
-                        };
-                    }
-                    content = try joined.toOwnedSlice(a);
-                }
-            }
-            try msgs.append(a, .{ .role = role, .content = content });
-        }
-        in_ids = try chat_mod.formatMessages(a, tk, msgs.items);
+        const msgs = o.get("messages") orelse return sendJson(a, fd, "400 Bad Request", "{\"error\":\"missing messages\"}");
+        if (msgs != .array) return sendJson(a, fd, "400 Bad Request", "{\"error\":\"messages must be array\"}");
+        tools.options = chat_mod.Options.parse(arena, o) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            error.UnsupportedToolChoice => return sendJson(a, fd, "400 Bad Request", "{\"error\":\"supported tool_choice values are auto and none\"}"),
+            else => return sendJson(a, fd, "400 Bad Request", "{\"error\":\"invalid function tools\"}"),
+        };
+        in_ids = chat_mod.formatMessages(a, tk, msgs.array.items, tools.options) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => return sendJson(a, fd, "400 Bad Request", "{\"error\":\"invalid chat messages or unmatched tool results\"}"),
+        };
     } else {
         const prompt = if (o.get("prompt")) |v| (if (v == .string) v.string else "") else "";
         const raw_enc = try tk.encode(prompt, false);
@@ -440,60 +439,49 @@ fn handleCompletions(
     var gen_reason: std.ArrayList(u8) = .empty;
     defer gen_reason.deinit(a);
 
-    var in_think = false;
     var comp_tokens: u32 = 0;
-
     while (req_state.popToken()) |tok| {
         comp_tokens += 1;
-        var is_control = false;
-        if (is_chat and tok == chat_mod.Special.think) {
-            in_think = true;
-            is_control = true;
-        } else if (is_chat and tok == chat_mod.Special.think_end) {
-            in_think = false;
-            is_control = true;
-        }
-
-        if (!is_control) {
-            const single = [_]u32{tok};
-            const piece = try tk.decode(&single, true);
-            defer a.free(piece);
-
-            if (stream) {
-                var chunk: std.ArrayList(u8) = .empty;
-                defer chunk.deinit(a);
-                if (is_chat) {
-                    const field = if (in_think) "reasoning_content" else "content";
-                    try chunk.appendSlice(a, "data: {\"id\":\"cmpl-");
-                    var idb: [24]u8 = undefined;
-                    try chunk.appendSlice(a, try std.fmt.bufPrint(&idb, "{d}", .{req_id}));
-                    try chunk.appendSlice(a, "\",\"object\":\"chat.completion.chunk\",\"model\":\"" ++ MODEL_ID ++ "\",\"choices\":[{\"index\":0,\"delta\":{\"");
-                    try chunk.appendSlice(a, field);
-                    try chunk.appendSlice(a, "\":");
-                    try appendJsonEscaped(a, &chunk, piece);
-                    try chunk.appendSlice(a, "},\"finish_reason\":null}]}\n\n");
-                } else {
-                    try chunk.appendSlice(a, "data: {\"id\":\"cmpl-");
-                    var idb: [24]u8 = undefined;
-                    try chunk.appendSlice(a, try std.fmt.bufPrint(&idb, "{d}", .{req_id}));
-                    try chunk.appendSlice(a, "\",\"object\":\"text_completion\",\"model\":\"" ++ MODEL_ID ++ "\",\"choices\":[{\"index\":0,\"text\":");
-                    try appendJsonEscaped(a, &chunk, piece);
-                    try chunk.appendSlice(a, ",\"finish_reason\":null}]}\n\n");
-                }
-                writeAll(fd, chunk.items) catch {
-                    req_state.cancel();
-                    return;
-                };
+        if (is_chat and try tools.control(tok)) continue;
+        const single = [_]u32{tok};
+        const piece = try tk.decode(&single, true);
+        defer a.free(piece);
+        if (is_chat and try tools.consume(piece)) continue;
+        const in_think = tools.reasoning();
+        if (stream) {
+            var chunk: std.ArrayList(u8) = .empty;
+            defer chunk.deinit(a);
+            if (is_chat) {
+                const field = if (in_think) "reasoning_content" else "content";
+                try chunk.appendSlice(a, "data: {\"id\":\"cmpl-");
+                var idb: [24]u8 = undefined;
+                try chunk.appendSlice(a, try std.fmt.bufPrint(&idb, "{d}", .{req_id}));
+                try chunk.appendSlice(a, "\",\"object\":\"chat.completion.chunk\",\"model\":\"" ++ MODEL_ID ++ "\",\"choices\":[{\"index\":0,\"delta\":{\"");
+                try chunk.appendSlice(a, field);
+                try chunk.appendSlice(a, "\":");
+                try appendJsonEscaped(a, &chunk, piece);
+                try chunk.appendSlice(a, "},\"finish_reason\":null}]}\n\n");
             } else {
-                if (in_think) {
-                    try gen_reason.appendSlice(a, piece);
-                } else {
-                    try gen_content.appendSlice(a, piece);
-                }
+                try chunk.appendSlice(a, "data: {\"id\":\"cmpl-");
+                var idb: [24]u8 = undefined;
+                try chunk.appendSlice(a, try std.fmt.bufPrint(&idb, "{d}", .{req_id}));
+                try chunk.appendSlice(a, "\",\"object\":\"text_completion\",\"model\":\"" ++ MODEL_ID ++ "\",\"choices\":[{\"index\":0,\"text\":");
+                try appendJsonEscaped(a, &chunk, piece);
+                try chunk.appendSlice(a, ",\"finish_reason\":null}]}\n\n");
+            }
+            writeAll(fd, chunk.items) catch {
+                req_state.cancel();
+                return;
+            };
+        } else {
+            if (in_think) {
+                try gen_reason.appendSlice(a, piece);
+            } else {
+                try gen_content.appendSlice(a, piece);
             }
         }
     }
-    const finish_reason = req_state.finish_reason;
+    const finish_reason = try tools.finish(req_state.finish_reason);
     const pref_s = @as(f64, @floatFromInt(req_state.prefill_ns)) / 1e9;
     const dec_s = @as(f64, @floatFromInt(@max(req_state.decode_end_ns - req_state.decode_start_ns, 1))) / 1e9;
     const tok_s = if (comp_tokens > 1) @as(f64, @floatFromInt(comp_tokens - 1)) / dec_s else 0.0;
@@ -507,8 +495,7 @@ fn handleCompletions(
     });
 
     if (stream) {
-        var fin: std.ArrayList(u8) = .empty;
-        defer fin.deinit(a);
+        try tool_calls.streamCalls(a, SseSink{ .fd = fd }, req_id, MODEL_ID, tools.calls.items);
         const obj_type = if (is_chat) "chat.completion.chunk" else "text_completion";
         const body_chunk = try std.fmt.allocPrint(
             a,
@@ -530,7 +517,11 @@ fn handleCompletions(
         );
         defer a.free(hdr);
         try resp.appendSlice(a, hdr);
-        try appendJsonEscaped(a, &resp, gen_content.items);
+        if (tools.calls.items.len != 0 and gen_content.items.len == 0)
+            try resp.appendSlice(a, "null")
+        else
+            try appendJsonEscaped(a, &resp, gen_content.items);
+        try tool_calls.appendCalls(a, &resp, tools.calls.items);
         if (gen_reason.items.len > 0) {
             try resp.appendSlice(a, ",\"reasoning_content\":");
             try appendJsonEscaped(a, &resp, gen_reason.items);
@@ -560,4 +551,8 @@ fn handleCompletions(
         try resp.appendSlice(a, tail);
     }
     return sendJson(a, fd, "200 OK", resp.items);
+}
+
+test "chat completion HTTP response with tools, both transports" {
+    try @import("tool_calls_test.zig").checkHttp(handleCompletions);
 }
